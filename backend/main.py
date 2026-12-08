@@ -13,7 +13,9 @@ SAMPLES_DIR = WORKSPACE_ROOT / "samples"
 OUTPUTS_DIR = WORKSPACE_ROOT / "backend" / "outputs"
 OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
 
-app = FastAPI(title="AquaStrobe AI Backend", version="0.1.0")
+PIPELINE_CACHE_VERSION = 10
+
+app = FastAPI(title="AquaStrobe AI Backend", version="0.2.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -32,12 +34,14 @@ engine = UnderwaterMaskEngine()
 def process_and_cache(image_path: Path, job_id: str) -> dict:
     job_dir = OUTPUTS_DIR / job_id
     mask_path = job_dir / "mask_pack.png"
+    aux_path = job_dir / "aux_pack.png"
     raw_out_path = job_dir / "source.png"
     meta_path = job_dir / "meta.json"
 
-    if mask_path.exists() and raw_out_path.exists() and meta_path.exists():
+    if mask_path.exists() and aux_path.exists() and raw_out_path.exists() and meta_path.exists():
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        return meta
+        if meta.get("diagnostics", {}).get("pipeline_version") == PIPELINE_CACHE_VERSION:
+            return meta
 
     job_dir.mkdir(parents=True, exist_ok=True)
     rgb = decode_image_file(image_path, max_edge=2560)
@@ -45,11 +49,13 @@ def process_and_cache(image_path: Path, job_id: str) -> dict:
 
     Image.fromarray(rgb).save(raw_out_path, format="PNG")
     Image.fromarray(result["mask_pack"], mode="RGBA").save(mask_path, format="PNG")
+    Image.fromarray(result["aux_pack"], mode="RGBA").save(aux_path, format="PNG")
 
     payload = {
         "jobId": job_id,
         "rawUrl": f"/static/outputs/{job_id}/source.png",
         "maskUrl": f"/static/outputs/{job_id}/mask_pack.png",
+        "auxUrl": f"/static/outputs/{job_id}/aux_pack.png",
         "referenceUrl": None,
         "diagnostics": result["diagnostics"],
     }
@@ -59,7 +65,7 @@ def process_and_cache(image_path: Path, job_id: str) -> dict:
 
 @app.get("/api/health")
 def health() -> dict:
-    return {"status": "ok", "device": str(engine.device)}
+    return {"status": "ok", "version": PIPELINE_CACHE_VERSION, "device": str(engine.device)}
 
 
 @app.get("/api/sample")
@@ -91,7 +97,6 @@ async def analyze_upload(file: UploadFile = File(...)) -> dict:
     orig_path = job_dir / f"original{suffix}"
     orig_path.write_bytes(content)
 
-    # Force fresh run if meta not cached for this exact SHA1
     payload = process_and_cache(orig_path, job_id)
     payload["title"] = file.filename or "自定义上传照片"
     return payload
@@ -100,4 +105,3 @@ async def analyze_upload(file: UploadFile = File(...)) -> dict:
 FRONTEND_DIST = WORKSPACE_ROOT / "frontend" / "dist"
 if FRONTEND_DIST.exists():
     app.mount("/", StaticFiles(directory=str(FRONTEND_DIST), html=True), name="frontend")
-

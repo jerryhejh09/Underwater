@@ -10,9 +10,15 @@ import {
   RotateCcw,
   Zap,
   Compass,
+  Fish,
+  Crosshair,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
-import { GradingParams, PRESETS } from './presets';
+import { GradingParams, HeroFocus, PRESETS, TYNDALL_STYLES, TyndallStyle } from './presets';
 import { MaskInspectMode, UnderwaterWebGLRenderer } from './webglRenderer';
+
+type NumericGradingKey = Exclude<keyof GradingParams, 'sunStyle' | 'heroFocus'>;
 
 interface Diagnostics {
   width: number;
@@ -23,9 +29,14 @@ interface Diagnostics {
   red_loss_pct: number;
   water_type: string;
   water_rgb: number[];
+  hero_subject?: 'diver' | 'marine' | 'reef' | 'water';
+  scene_luma?: number;
+  detected_summary?: string;
   coverage: {
     skin_pct: number;
-    wetsuit_pct: number;
+    suit_pct?: number;
+    wetsuit_pct?: number;
+    marine_pct?: number;
     reef_pct: number;
     water_pct: number;
   };
@@ -36,31 +47,40 @@ interface AnalyzeResponse {
   title: string;
   rawUrl: string;
   maskUrl: string;
+  auxUrl?: string | null;
   referenceUrl: string | null;
   diagnostics: Diagnostics;
 }
 
 export function App() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const stageRef = useRef<HTMLDivElement | null>(null);
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const rendererRef = useRef<UnderwaterWebGLRenderer | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [scene, setScene] = useState<AnalyzeResponse | null>(null);
-  const [loadingText, setLoadingText] = useState<string | null>('正在启动 AI 水下视觉引擎并加载样片...');
+  const [canvasBox, setCanvasBox] = useState<{ width: number; height: number } | null>(null);
+  const [zoom, setZoom] = useState<number>(1.0);
+  const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [isPanning, setIsPanning] = useState<boolean>(false);
+  const panStartRef = useRef<{ x: number; y: number; panX: number; panY: number } | null>(null);
+  const zoomRef = useRef<number>(1.0);
+  const gestureStartZoomRef = useRef<number>(1.0);
+  const [loadingText, setLoadingText] = useState<string | null>('正在启动 AI 水下五层视觉引擎并加载样片...');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const [activePresetId, setActivePresetId] = useState<string>(PRESETS[0].id);
   const [params, setParams] = useState<GradingParams>({ ...PRESETS[0].params });
 
-  // 0: Raw vs AI, 1: AI vs Photographer Reference, 2: Full AI
   const [compareMode, setCompareMode] = useState<0 | 1 | 2>(0);
   const [splitPos, setSplitPos] = useState<number>(0.22);
   const [isDraggingSplit, setIsDraggingSplit] = useState<boolean>(false);
+  const [isDraggingLight, setIsDraggingLight] = useState<boolean>(false);
+  const [showLightHandle, setShowLightHandle] = useState<boolean>(true);
   const [inspectMode, setInspectMode] = useState<MaskInspectMode>('none');
   const [holdingOriginal, setHoldingOriginal] = useState<boolean>(false);
 
-  // Initialize WebGL2 Renderer & fetch built-in sample
   useEffect(() => {
     if (!canvasRef.current) return;
     try {
@@ -73,11 +93,19 @@ export function App() {
 
     (async () => {
       try {
-        setLoadingText('AI 正在识别人物皮肤、潜服、礁石与 3D 景深蒙版...');
+        setLoadingText('AI 正在识别人物皮肤、任意色潜服、海洋生物、礁石与 3D 景深...');
         const resp = await fetch('/api/sample');
         if (!resp.ok) throw new Error(`后端接口返回 ${resp.status}`);
         const data: AnalyzeResponse = await resp.json();
-        await rendererRef.current!.loadScene(data.rawUrl, data.maskUrl, data.referenceUrl);
+        await rendererRef.current!.loadScene(
+          data.rawUrl,
+          data.maskUrl,
+          data.auxUrl,
+          data.referenceUrl,
+          data.diagnostics.water_rgb,
+          data.diagnostics.scene_luma,
+          data.diagnostics.hero_subject
+        );
         setScene(data);
         setLoadingText(null);
       } catch (err: any) {
@@ -87,7 +115,6 @@ export function App() {
     })();
   }, []);
 
-  // Re-render WebGL2 at 60fps whenever sliders, split curtain, or mask view change
   useEffect(() => {
     if (!rendererRef.current || !scene) return;
     const effectiveSplit = holdingOriginal ? 1.0 : splitPos;
@@ -99,7 +126,6 @@ export function App() {
     });
   }, [params, splitPos, compareMode, inspectMode, holdingOriginal, scene]);
 
-  // Keyboard shortcuts: 'O' toggles composite mask overlay (like Lightroom!), Space holds original
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement) return;
@@ -108,6 +134,17 @@ export function App() {
       } else if (e.code === 'Space') {
         e.preventDefault();
         setHoldingOriginal(true);
+      } else if (e.key === '0') {
+        setZoom(1.0);
+        setPan({ x: 0, y: 0 });
+      } else if (e.key === '=' || e.key === '+') {
+        setZoom((z) => Math.min(5.0, +(z * 1.25).toFixed(3)));
+      } else if (e.key === '-' || e.key === '_') {
+        setZoom((z) => {
+          const next = Math.max(0.5, +(z / 1.25).toFixed(3));
+          if (next <= 1.0) setPan({ x: 0, y: 0 });
+          return next;
+        });
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {
@@ -123,12 +160,20 @@ export function App() {
     };
   }, []);
 
-  // Split curtain mouse drag handling
   const updateSplitFromClientX = useCallback((clientX: number) => {
     if (!wrapperRef.current) return;
     const rect = wrapperRef.current.getBoundingClientRect();
     const ratio = (clientX - rect.left) / Math.max(rect.width, 1);
     setSplitPos(Math.min(0.98, Math.max(0.02, ratio)));
+  }, []);
+
+  const updateLightFromClientPos = useCallback((clientX: number, clientY: number) => {
+    if (!wrapperRef.current) return;
+    const rect = wrapperRef.current.getBoundingClientRect();
+    // Allow dragging light origin OUTSIDE the photo frame ([-0.55, 1.55])!
+    const rx = Math.min(1.55, Math.max(-0.55, (clientX - rect.left) / Math.max(rect.width, 1)));
+    const ry = Math.min(1.55, Math.max(-0.55, (clientY - rect.top) / Math.max(rect.height, 1)));
+    setParams((prev) => ({ ...prev, sunOriginX: rx, sunOriginY: ry }));
   }, []);
 
   useEffect(() => {
@@ -143,11 +188,148 @@ export function App() {
     };
   }, [isDraggingSplit, updateSplitFromClientX]);
 
+  useEffect(() => {
+    if (!isDraggingLight) return;
+    const onMove = (e: MouseEvent) => updateLightFromClientPos(e.clientX, e.clientY);
+    const onUp = () => setIsDraggingLight(false);
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    return () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+  }, [isDraggingLight, updateLightFromClientPos]);
+
+  useEffect(() => {
+    zoomRef.current = zoom;
+  }, [zoom]);
+
+  useEffect(() => {
+    if (!isPanning) return;
+    const onMove = (e: MouseEvent) => {
+      if (!panStartRef.current) return;
+      const dx = e.clientX - panStartRef.current.x;
+      const dy = e.clientY - panStartRef.current.y;
+      setPan({ x: panStartRef.current.panX + dx, y: panStartRef.current.panY + dy });
+    };
+    const onUp = () => {
+      setIsPanning(false);
+      panStartRef.current = null;
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    return () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+  }, [isPanning]);
+
+  // Native Mac Trackpad two-finger pinch-to-zoom (Chrome/Arc/Edge wheel+ctrlKey & Safari gesture events) + two-finger pan
+  useEffect(() => {
+    const stage = stageRef.current;
+    if (!stage) return;
+
+    const applyZoomAroundPoint = (nextZoomRaw: number, clientX: number, clientY: number) => {
+      const prevZoom = zoomRef.current;
+      const nextZoom = Math.min(5.0, Math.max(0.5, nextZoomRaw));
+      if (Math.abs(nextZoom - prevZoom) < 0.0005) return;
+      zoomRef.current = nextZoom;
+      const rect = stage.getBoundingClientRect();
+      const cx = clientX - (rect.left + rect.width * 0.5);
+      const cy = clientY - (rect.top + rect.height * 0.5);
+      const ratio = nextZoom / prevZoom;
+      setZoom(nextZoom);
+      if (nextZoom <= 1.0) {
+        setPan({ x: 0, y: 0 });
+      } else {
+        setPan((p) => ({
+          x: cx - (cx - p.x) * ratio,
+          y: cy - (cy - p.y) * ratio,
+        }));
+      }
+    };
+
+    const onWheel = (e: WheelEvent) => {
+      // Mac trackpad two-finger pinch fires wheel with ctrlKey=true; also support Cmd+wheel
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        const factor = Math.exp(-e.deltaY * 0.01);
+        applyZoomAroundPoint(zoomRef.current * factor, e.clientX, e.clientY);
+        return;
+      }
+      // When zoomed in (> 100%), Mac trackpad two-finger scroll pans smoothly!
+      if (zoomRef.current > 1.01) {
+        e.preventDefault();
+        setPan((p) => ({ x: p.x - e.deltaX, y: p.y - e.deltaY }));
+        return;
+      }
+      // Standard mouse wheel zoom (vertical notch scroll when not panning)
+      if (Math.abs(e.deltaX) < 1 && Math.abs(e.deltaY) >= 20) {
+        e.preventDefault();
+        const factor = Math.exp(-e.deltaY * 0.0025);
+        applyZoomAroundPoint(zoomRef.current * factor, e.clientX, e.clientY);
+      }
+    };
+
+    // Safari macOS native trackpad pinch events (gesturestart / gesturechange)
+    const onGestureStart = (e: any) => {
+      e.preventDefault();
+      gestureStartZoomRef.current = zoomRef.current;
+    };
+    const onGestureChange = (e: any) => {
+      e.preventDefault();
+      const scale = typeof e.scale === 'number' ? e.scale : 1.0;
+      const cx = typeof e.clientX === 'number' ? e.clientX : stage.getBoundingClientRect().left + stage.clientWidth / 2;
+      const cy = typeof e.clientY === 'number' ? e.clientY : stage.getBoundingClientRect().top + stage.clientHeight / 2;
+      applyZoomAroundPoint(gestureStartZoomRef.current * scale, cx, cy);
+    };
+    const onGestureEnd = (e: any) => {
+      e.preventDefault();
+    };
+
+    stage.addEventListener('wheel', onWheel, { passive: false });
+    stage.addEventListener('gesturestart', onGestureStart as EventListener, { passive: false });
+    stage.addEventListener('gesturechange', onGestureChange as EventListener, { passive: false });
+    stage.addEventListener('gestureend', onGestureEnd as EventListener, { passive: false });
+    return () => {
+      stage.removeEventListener('wheel', onWheel);
+      stage.removeEventListener('gesturestart', onGestureStart as EventListener);
+      stage.removeEventListener('gesturechange', onGestureChange as EventListener);
+      stage.removeEventListener('gestureend', onGestureEnd as EventListener);
+    };
+  }, []);
+
+  // Keep .canvas-wrapper & .webgl-canvas strictly matched to image aspect ratio (zero letterbox gap)
+  useEffect(() => {
+    const stage = stageRef.current;
+    if (!stage || !scene) return;
+    const imgW = scene.diagnostics.width;
+    const imgH = scene.diagnostics.height;
+    if (!imgW || !imgH) return;
+
+    const recompute = () => {
+      const rect = stage.getBoundingClientRect();
+      // Keep generous dark stage margin around canvas so off-canvas light origin can be dragged freely
+      const availW = Math.max(rect.width - 96, 140);
+      const availH = Math.max(rect.height - 80, 140);
+      const scale = Math.min(availW / imgW, availH / imgH);
+      setCanvasBox({
+        width: Math.max(1, Math.round(imgW * scale)),
+        height: Math.max(1, Math.round(imgH * scale)),
+      });
+    };
+
+    recompute();
+    const ro = new ResizeObserver(recompute);
+    ro.observe(stage);
+    return () => ro.disconnect();
+  }, [scene]);
+
   const handleUploadFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file || !rendererRef.current) return;
     setErrorMsg(null);
-    setLoadingText(`正在解码并提取「${file.name}」的多层水下蒙版...`);
+    setLoadingText(`正在智能识别「${file.name}」中的潜水员、潜服潜具、海洋生物与珊瑚礁...`);
 
     try {
       const formData = new FormData();
@@ -155,12 +337,31 @@ export function App() {
       const resp = await fetch('/api/analyze', { method: 'POST', body: formData });
       if (!resp.ok) throw new Error(`上传分析失败 (${resp.status})`);
       const data: AnalyzeResponse = await resp.json();
-      await rendererRef.current.loadScene(data.rawUrl, data.maskUrl, data.referenceUrl);
+      await rendererRef.current.loadScene(
+        data.rawUrl,
+        data.maskUrl,
+        data.auxUrl,
+        data.referenceUrl,
+        data.diagnostics.water_rgb,
+        data.diagnostics.scene_luma,
+        data.diagnostics.hero_subject
+      );
       setScene(data);
+      // Auto-select Pelagic Giant preset if significant marine life (>2%) is present with no reef!
+      if ((data.diagnostics.coverage.marine_pct ?? 0) > 2.0 && data.diagnostics.coverage.reef_pct < 3.0) {
+        const pelagic = PRESETS.find((p) => p.id === 'pelagic_giant');
+        if (pelagic) {
+          setActivePresetId(pelagic.id);
+          setParams({ ...pelagic.params });
+        }
+      }
       if (!data.referenceUrl && compareMode === 1) {
         setCompareMode(0);
       }
+      setSplitPos(0.45);
       setInspectMode('none');
+      setZoom(1.0);
+      setPan({ x: 0, y: 0 });
     } catch (err: any) {
       setErrorMsg(err.message || '图片处理出错');
     } finally {
@@ -176,14 +377,24 @@ export function App() {
     setParams({ ...found.params });
   };
 
-  const updateParam = <K extends keyof GradingParams>(key: K, value: number) => {
+  const updateParam = (key: NumericGradingKey, value: number) => {
     setParams((prev) => ({ ...prev, [key]: value }));
+  };
+
+  const handleSelectTyndallStyle = (styleId: TyndallStyle) => {
+    const meta = TYNDALL_STYLES.find((s) => s.id === styleId);
+    if (!meta) return;
+    setShowLightHandle(true);
+    setParams((prev) => ({
+      ...prev,
+      sunStyle: styleId,
+      ...meta.defaults,
+    }));
   };
 
   const handleExport = () => {
     if (!rendererRef.current || !scene) return;
     const dataUrl = rendererRef.current.exportFullResDataUrl(params);
-    // Restore interactive view immediately after snapshot
     rendererRef.current.render(params, { splitPos, compareMode, inspectMode });
 
     const a = document.createElement('a');
@@ -194,7 +405,7 @@ export function App() {
 
   const renderSlider = (
     label: string,
-    key: keyof GradingParams,
+    key: NumericGradingKey,
     min: number,
     max: number,
     step = 0.01,
@@ -238,9 +449,11 @@ export function App() {
       ? 'AI 虚拟布光结果 (AquaStrobe)'
       : '摄影师手工精修参考 (Reference)';
 
+  const suitPct = scene?.diagnostics.coverage.suit_pct ?? scene?.diagnostics.coverage.wetsuit_pct ?? 0;
+  const marinePct = scene?.diagnostics.coverage.marine_pct ?? 0;
+
   return (
     <div className="studio-shell">
-      {/* Top Bar */}
       <header className="topbar">
         <div className="brand">
           <div className="brand-badge">
@@ -248,7 +461,7 @@ export function App() {
           </div>
           <div>
             <span className="brand-title">AquaStrobe AI</span>
-            <span className="brand-sub">水下虚拟闪光灯 · 智能分区调色原型</span>
+            <span className="brand-sub">五层语义识别 · 人物/任意色潜服/海洋生物/珊瑚礁独立布光</span>
           </div>
         </div>
 
@@ -275,12 +488,9 @@ export function App() {
         </div>
       </header>
 
-      {/* Main Workspace */}
       <div className="workspace">
-        {/* Left Viewport Column */}
         <div className="viewport-col">
           <div className="viewport-toolbar">
-            {/* Compare Mode Switcher */}
             <div className="pill-group">
               <button
                 className={`pill-btn ${compareMode === 0 && inspectMode === 'none' ? 'active' : ''}`}
@@ -313,18 +523,50 @@ export function App() {
               </button>
             </div>
 
-            {/* AI Layer Mask X-Ray Switcher */}
+            <div className="pill-group">
+              <button
+                className="pill-btn"
+                title="缩小 (-)"
+                onClick={() => {
+                  const next = Math.max(0.5, +(zoom / 1.25).toFixed(3));
+                  setZoom(next);
+                  if (next <= 1.0) setPan({ x: 0, y: 0 });
+                }}
+              >
+                <ZoomOut size={13} />
+              </button>
+              <button
+                className={`pill-btn ${Math.abs(zoom - 1.0) > 0.02 ? 'active' : ''}`}
+                title="点击复位适应窗口 (快捷键 0)"
+                style={{ minWidth: 48, justifyContent: 'center', fontVariantNumeric: 'tabular-nums' }}
+                onClick={() => {
+                  setZoom(1.0);
+                  setPan({ x: 0, y: 0 });
+                }}
+              >
+                {Math.round(zoom * 100)}%
+              </button>
+              <button
+                className="pill-btn"
+                title="放大 (+)"
+                onClick={() => setZoom((z) => Math.min(5.0, +(z * 1.25).toFixed(3)))}
+              >
+                <ZoomIn size={13} />
+              </button>
+            </div>
+
             <div className="pill-group">
               <span style={{ fontSize: 11, color: '#64748b', padding: '0 6px', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                <Layers size={12} /> 蒙版检查 (快捷键 O):
+                <Layers size={12} /> 蒙版检查 (O):
               </span>
               {(
                 [
                   ['none', '关闭'],
-                  ['composite', '四层总览'],
-                  ['skin', '人物皮肤'],
-                  ['wetsuit', '黑潜服'],
-                  ['reef', '礁石前景'],
+                  ['composite', '五层总览'],
+                  ['skin', '裸露皮肤'],
+                  ['suit', '潜服/潜具'],
+                  ['marine', '海洋生物'],
+                  ['reef', '珊瑚礁/地形'],
                   ['depth', '3D 衰减景深'],
                 ] as [MaskInspectMode, string][]
               ).map(([mode, label]) => (
@@ -339,8 +581,36 @@ export function App() {
             </div>
           </div>
 
-          {/* WebGL2 Interactive Canvas */}
-          <div className="canvas-stage">
+          <div
+            className={`canvas-stage ${isPanning ? 'panning' : ''}`}
+            ref={stageRef}
+            onDoubleClick={(e) => {
+              if ((e.target as HTMLElement).closest('.light-origin-handle')) return;
+              if (zoom > 1.05) {
+                setZoom(1.0);
+                setPan({ x: 0, y: 0 });
+              } else {
+                const rect = stageRef.current?.getBoundingClientRect();
+                if (rect) {
+                  const cx = e.clientX - (rect.left + rect.width * 0.5);
+                  const cy = e.clientY - (rect.top + rect.height * 0.5);
+                  setZoom(2.0);
+                  setPan({ x: -cx, y: -cy });
+                } else {
+                  setZoom(2.0);
+                }
+              }
+            }}
+            onMouseDown={(e) => {
+              // Middle-click or Option/Alt+left-click pans when zoomed; or left-click directly in single/inspect mode
+              const canLeftPan = zoom > 1.02 && (inspectMode !== 'none' || compareMode === 2);
+              if (e.button === 1 || (e.button === 0 && (e.altKey || canLeftPan))) {
+                e.preventDefault();
+                setIsPanning(true);
+                panStartRef.current = { x: e.clientX, y: e.clientY, panX: pan.x, panY: pan.y };
+              }
+            }}
+          >
             {loadingText && (
               <div className="loading-overlay">
                 <div className="spinner" />
@@ -365,39 +635,81 @@ export function App() {
             )}
 
             <div
-              ref={wrapperRef}
-              className="canvas-wrapper"
-              onMouseDown={(e) => {
-                if (inspectMode === 'none' && compareMode !== 2) {
-                  setIsDraggingSplit(true);
-                  updateSplitFromClientX(e.clientX);
-                }
-              }}
+              className="canvas-outer"
+              style={
+                canvasBox
+                  ? {
+                      width: canvasBox.width,
+                      height: canvasBox.height,
+                      transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+                    }
+                  : undefined
+              }
             >
-              <canvas ref={canvasRef} className="webgl-canvas" />
+              <div
+                ref={wrapperRef}
+                className="canvas-wrapper"
+                onMouseDown={(e) => {
+                  if (e.altKey || e.button === 1) return;
+                  if (inspectMode === 'none' && compareMode !== 2) {
+                    setIsDraggingSplit(true);
+                    updateSplitFromClientX(e.clientX);
+                  }
+                }}
+              >
+                <canvas ref={canvasRef} className="webgl-canvas" />
 
-              <div className="corner-tag left">{leftLabel}</div>
-              {rightLabel && <div className="corner-tag right">{rightLabel}</div>}
+                <div className="corner-tag left">{leftLabel}</div>
+                {rightLabel && <div className="corner-tag right">{rightLabel}</div>}
 
-              {inspectMode === 'none' && compareMode !== 2 && !holdingOriginal && (
-                <div className="split-divider" style={{ left: `${splitPos * 100}%` }}>
-                  <div className="split-knob">◄►</div>
+                {inspectMode === 'none' && compareMode !== 2 && !holdingOriginal && (
+                  <div
+                    className="split-divider"
+                    style={{ left: `${splitPos * 100}%`, transform: `translateX(-1px) scaleX(${1 / zoom})` }}
+                  >
+                    <div
+                      className="split-knob"
+                      style={{ transform: `translate(-50%, -50%) scaleY(${1 / zoom})` }}
+                    >
+                      ◄►
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {inspectMode === 'none' && !holdingOriginal && showLightHandle && params.sunbeams > 0.04 && (
+                <div
+                  className={`light-origin-handle ${isDraggingLight ? 'dragging' : ''}`}
+                  style={{
+                    left: `${params.sunOriginX * 100}%`,
+                    top: `${params.sunOriginY * 100}%`,
+                    transform: `translate(-50%, -50%) scale(${1 / zoom})`,
+                  }}
+                  title="拖拽移动光源起点（支持拖出画布之外）"
+                  onMouseDown={(e) => {
+                    e.stopPropagation();
+                    setIsDraggingLight(true);
+                    updateLightFromClientPos(e.clientX, e.clientY);
+                  }}
+                >
+                  <div className="light-origin-core" />
                 </div>
               )}
             </div>
           </div>
 
-          {/* Bottom Optical Diagnostics Bar */}
           {scene && (
             <div className="diagnostics-bar">
               <div className="diag-items">
+                {scene.diagnostics.detected_summary && (
+                  <span className="diag-chip">
+                    <Compass size={13} color="#38bdf8" />
+                    识别结果: <strong style={{ color: '#e2e8f0' }}>{scene.diagnostics.detected_summary}</strong>
+                  </span>
+                )}
                 <span className="diag-chip">
-                  <Compass size={13} color="#38bdf8" />
-                  水质诊断: <strong style={{ color: '#e2e8f0' }}>{scene.diagnostics.water_type}</strong>
-                </span>
-                <span className="diag-chip">
-                  估算等效水深: <strong style={{ color: '#38bdf8' }}>~{scene.diagnostics.estimated_depth_m}m</strong>
-                  (红光衰减 {scene.diagnostics.red_loss_pct}%)
+                  水深 <strong style={{ color: '#38bdf8' }}>~{scene.diagnostics.estimated_depth_m}m</strong>
+                  (红衰 {scene.diagnostics.red_loss_pct}%)
                 </span>
                 <span className="diag-chip">
                   <span className="dot" style={{ background: '#fb7185' }} />
@@ -405,27 +717,29 @@ export function App() {
                 </span>
                 <span className="diag-chip">
                   <span className="dot" style={{ background: '#c084fc' }} />
-                  潜服 {scene.diagnostics.coverage.wetsuit_pct}%
+                  潜服/潜具 {suitPct}%
+                </span>
+                <span className="diag-chip">
+                  <span className="dot" style={{ background: '#22d3ee' }} />
+                  海洋生物 {marinePct}%
                 </span>
                 <span className="diag-chip">
                   <span className="dot" style={{ background: '#34d399' }} />
                   礁石 {scene.diagnostics.coverage.reef_pct}%
                 </span>
                 <span className="diag-chip">
-                  <span className="dot" style={{ background: '#38bdf8' }} />
+                  <span className="dot" style={{ background: '#3b82f6' }} />
                   水体 {scene.diagnostics.coverage.water_pct}%
                 </span>
               </div>
               <div>
-                推理耗时 {scene.diagnostics.inference_ms}ms ({scene.diagnostics.device}) · 按住空格对比原图
+                推理耗时 {scene.diagnostics.inference_ms}ms ({scene.diagnostics.device})
               </div>
             </div>
           )}
         </div>
 
-        {/* Right Photographer Virtual Strobe Console */}
         <aside className="sidebar">
-          {/* 1. Master Presets */}
           <div className="section-card">
             <div className="section-header">
               <div className="section-title">
@@ -446,51 +760,83 @@ export function App() {
                 </button>
               ))}
             </div>
+            <div style={{ marginTop: 10 }}>
+              <div className="slider-label-line" style={{ marginBottom: 6 }}>
+                <span>视觉主角焦点 (最亮主体)</span>
+                <span className="slider-val">
+                  {params.heroFocus === 'auto'
+                    ? `自动 (${scene?.diagnostics.hero_subject === 'diver' ? '潜水员' : scene?.diagnostics.hero_subject === 'marine' ? '海洋生物' : scene?.diagnostics.hero_subject === 'reef' ? '珊瑚礁' : '均衡'})`
+                    : params.heroFocus === 'diver'
+                    ? '突出潜水员'
+                    : params.heroFocus === 'marine'
+                    ? '突出海洋生物'
+                    : '突出珊瑚礁'}
+                </span>
+              </div>
+              <div className="pill-group" style={{ width: '100%', justifyContent: 'space-between' }}>
+                {(
+                  [
+                    ['auto', '自动'],
+                    ['diver', '潜水员'],
+                    ['marine', '海洋生物'],
+                    ['reef', '珊瑚礁'],
+                  ] as [HeroFocus, string][]
+                ).map(([hf, label]) => (
+                  <button
+                    key={hf}
+                    className={`pill-btn ${params.heroFocus === hf ? 'active' : ''}`}
+                    style={{ flex: 1, justifyContent: 'center', fontSize: 11, padding: '4px 4px' }}
+                    onClick={() => setParams((prev) => ({ ...prev, heroFocus: hf }))}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
           </div>
 
-          {/* 2. Key Strobe: Subject Skin & Wetsuit */}
           <div className="section-card">
             <div className="section-header">
               <div className="section-title">
                 <Zap size={14} color="#f59e0b" />
-                虚拟主灯：人物肤色与潜服
+                人物主灯：裸露皮肤与潜服潜具
               </div>
               <button
                 className="pill-btn"
                 style={{ fontSize: 11, padding: '2px 7px' }}
-                onClick={() => setInspectMode(inspectMode === 'skin' ? 'none' : 'skin')}
+                onClick={() => setInspectMode(inspectMode === 'skin' ? 'suit' : inspectMode === 'suit' ? 'none' : 'skin')}
               >
-                <Eye size={11} /> 看皮肤选区
+                <Eye size={11} /> 查皮肤/潜服
               </button>
             </div>
-            {renderSlider('主灯补光强度 (Skin Strobe)', 'skinStrobe', 0, 1.4)}
+            {renderSlider('裸露皮肤补光 (Skin Strobe)', 'skinStrobe', 0, 1.4)}
             {renderSlider('肤色色温：白皙 ↔ 古铜', 'skinWarmth', 0, 1.4)}
-            {renderSlider('肌肉与光影立体反差', 'skinContrast', 0, 1.4)}
-            {renderSlider('黑潜服去青雾压黑', 'wetsuitCrush', 0, 1.4)}
+            {renderSlider('皮肤光影立体反差', 'skinContrast', 0, 1.4)}
+            {renderSlider('潜服/脚蹼去水色原色还原', 'suitRestore', 0, 1.4)}
           </div>
 
-          {/* 3. Wide Fill Strobe: Reef & Distance Falloff */}
           <div className="section-card">
             <div className="section-header">
               <div className="section-title">
-                <Layers size={14} color="#10b981" />
-                广角辅灯：礁石与距离衰减
+                <Fish size={14} color="#22d3ee" />
+                海洋生物与珊瑚礁辅灯
               </div>
               <button
                 className="pill-btn"
                 style={{ fontSize: 11, padding: '2px 7px' }}
-                onClick={() => setInspectMode(inspectMode === 'depth' ? 'none' : 'depth')}
+                onClick={() => setInspectMode(inspectMode === 'marine' ? 'none' : 'marine')}
               >
-                <Eye size={11} /> 看衰减深度
+                <Eye size={11} /> 看海洋生物
               </button>
             </div>
+            {renderSlider('海洋生物清透还原 (鲸/鲨/龟/鱼)', 'marineClarity', 0, 1.4)}
+            {renderSlider('银鳞金属反光 (杰克鱼/沙丁鱼)', 'marineSilver', 0, 1.4)}
             {renderSlider('前景礁石去青绿偏色', 'reefNeutralize', 0, 1.3)}
             {renderSlider('岩石冷灰 (-) ↔ 珊瑚鲜艳 (+)', 'reefVibrance', -0.45, 1.4)}
-            {renderSlider('岩石表面微反差清晰度', 'rockClarity', 0, 1.4)}
+            {renderSlider('生物与岩石表面微反差', 'rockClarity', 0, 1.4)}
             {renderSlider('闪光距离衰减率 (Falloff)', 'depthFalloff', 0.25, 2.4)}
           </div>
 
-          {/* 4. Ambient Shutter: Water & Dehaze */}
           <div className="section-card">
             <div className="section-header">
               <div className="section-title">
@@ -504,16 +850,41 @@ export function App() {
             {renderSlider('净水度 (消除背散射灰雾)', 'dehaze', 0, 1.3)}
           </div>
 
-          {/* 5. Volumetric Sunbeams */}
           <div className="section-card">
             <div className="section-header">
               <div className="section-title">
                 <Sun size={14} color="#fcd34d" />
-                水下天光：体积丁达尔光束
+                水下天光：五种风格丁达尔光束
               </div>
+              <button
+                className={`pill-btn ${showLightHandle ? 'active' : ''}`}
+                style={{ fontSize: 11, padding: '2px 7px' }}
+                onClick={() => setShowLightHandle((v) => !v)}
+                title="在画布上显示/隐藏可拖拽的光源定位点"
+              >
+                <Crosshair size={11} /> {showLightHandle ? '光源锚点' : '显示锚点'}
+              </button>
             </div>
-            {renderSlider('水面追光光柱强度', 'sunbeams', 0, 1.4)}
-            {renderSlider('天光入射角度', 'sunAngle', -0.4, 0.4)}
+            <div className="tyndall-grid">
+              {TYNDALL_STYLES.map((st) => (
+                <button
+                  key={st.id}
+                  className={`tyndall-chip ${params.sunStyle === st.id ? 'active' : ''}`}
+                  onClick={() => handleSelectTyndallStyle(st.id)}
+                  title={st.desc}
+                >
+                  <span className="tyndall-chip-name">{st.name}</span>
+                  <span className="tyndall-chip-tag">{st.tag}</span>
+                </button>
+              ))}
+            </div>
+            <div className="tyndall-hint">
+              提示：光源圆点可自由拖到画布内外任意位置（如上方水面或侧方画外）
+            </div>
+            {renderSlider('光束强度 (Intensity)', 'sunbeams', 0, 1.45)}
+            {renderSlider('光束方向 / 角度', 'sunAngle', -0.95, 0.95)}
+            {renderSlider('光束扩散 / 覆盖范围', 'sunSpread', 0.15, 1.45)}
+            {renderSlider('光色冷暖：深海蓝 ↔ 暖金', 'sunWarmth', 0, 1.0)}
           </div>
         </aside>
       </div>

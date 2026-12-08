@@ -4,48 +4,59 @@ from PIL import Image
 from main import process_and_cache, SAMPLES_DIR, OUTPUTS_DIR
 
 
-def main() -> None:
-    sample_raw = SAMPLES_DIR / "sample_raw.png"
-    payload = process_and_cache(sample_raw, "builtin_freedive_sample")
-    print("Analysis payload:", payload)
+def save_debug_strip(job_id: str) -> None:
+    job_dir = OUTPUTS_DIR / job_id
+    raw_rgb = np.array(Image.open(job_dir / "source.png"))
+    mask_rgba = np.array(Image.open(job_dir / "mask_pack.png"))
+    aux_rgba = np.array(Image.open(job_dir / "aux_pack.png"))
 
-    mask_path = OUTPUTS_DIR / "builtin_freedive_sample" / "mask_pack.png"
-    mask_rgba = np.array(Image.open(mask_path))
-    raw_rgb = np.array(Image.open(sample_raw))
-
-    # Build a diagnostic visual strip: [Raw | Skin (Red) | Wetsuit (Yellow) | Reef (Green) | Depth (Magma-like)]
-    h, w = raw_rgb.shape[:2]
     skin = mask_rgba[:, :, 0:1] / 255.0
     suit = mask_rgba[:, :, 1:2] / 255.0
     reef = mask_rgba[:, :, 2:3] / 255.0
-    depth = mask_rgba[:, :, 3:4] / 255.0
+    marine = aux_rgba[:, :, 0:1] / 255.0
 
-    # Colorize composite overlay on dimmed raw
-    dim = raw_rgb.astype(np.float32) * 0.35
+    dim = raw_rgb.astype(np.float32) * 0.30
     overlay = (
         dim
-        + skin * np.array([255, 95, 50], dtype=np.float32) * 0.75
-        + suit * np.array([230, 60, 255], dtype=np.float32) * 0.75
-        + reef * np.array([60, 230, 120], dtype=np.float32) * 0.70
+        + skin * np.array([255, 100, 45], dtype=np.float32) * 0.85
+        + suit * np.array([195, 75, 255], dtype=np.float32) * 0.85
+        + marine * np.array([15, 225, 250], dtype=np.float32) * 0.85
+        + reef * np.array([50, 225, 120], dtype=np.float32) * 0.80
     )
     overlay = np.clip(overlay, 0, 255).astype(np.uint8)
 
-    depth_vis = np.concatenate(
-        [
-            np.clip(depth * 255.0 * 1.1, 0, 255),
-            np.clip(np.power(depth, 1.3) * 210.0, 0, 255),
-            np.clip((1.0 - depth) * 180.0 + 40.0, 0, 255),
-        ],
-        axis=-1,
-    ).astype(np.uint8)
-
     skin_vis = np.repeat(mask_rgba[:, :, 0:1], 3, axis=-1)
+    suit_vis = np.repeat(mask_rgba[:, :, 1:2], 3, axis=-1)
+    marine_vis = np.repeat(aux_rgba[:, :, 0:1], 3, axis=-1)
     reef_vis = np.repeat(mask_rgba[:, :, 2:3], 3, axis=-1)
 
-    strip = np.concatenate([raw_rgb, overlay, skin_vis, reef_vis, depth_vis], axis=1)
-    debug_out = OUTPUTS_DIR / "builtin_freedive_sample" / "debug_masks.jpg"
-    Image.fromarray(strip).save(debug_out, quality=90)
-    print("Saved debug masks strip to:", debug_out)
+    strip = np.concatenate([raw_rgb, overlay, skin_vis, suit_vis, marine_vis, reef_vis], axis=1)
+    # Resize strip if huge so it's easy to view
+    h, w = strip.shape[:2]
+    if w > 2400:
+        scale = 2400.0 / w
+        strip_pil = Image.fromarray(strip).resize((2400, int(round(h * scale))), Image.Resampling.LANCZOS)
+    else:
+        strip_pil = Image.fromarray(strip)
+
+    out_path = job_dir / "debug_v2_masks.jpg"
+    strip_pil.save(out_path, quality=90)
+    print(f"Saved {out_path}")
+
+
+def main() -> None:
+    targets = [
+        ("builtin_freedive_sample", SAMPLES_DIR / "sample_raw.png"),
+    ]
+    for uid in ["upload_3177f6e1d45c", "upload_3cbdd39474f5"]:
+        for cand in (OUTPUTS_DIR / uid).glob("original.*"):
+            targets.append((uid, cand))
+            break
+
+    for job_id, img_path in targets:
+        payload = process_and_cache(img_path, job_id)
+        print(f"[{job_id}] -> {payload['diagnostics']}")
+        save_debug_strip(job_id)
 
 
 if __name__ == "__main__":
