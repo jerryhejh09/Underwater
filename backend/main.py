@@ -8,9 +8,27 @@ from PIL import Image
 
 from pipeline import UnderwaterMaskEngine, decode_image_file
 
-WORKSPACE_ROOT = Path(__file__).resolve().parent.parent
-SAMPLES_DIR = WORKSPACE_ROOT / "samples"
-OUTPUTS_DIR = WORKSPACE_ROOT / "backend" / "outputs"
+_HERE = Path(__file__).resolve().parent
+WORKSPACE_ROOT = _HERE.parent if _HERE.name == "backend" else _HERE
+
+
+def _resolve_dir(*candidates: Path) -> Path:
+    for p in candidates:
+        if p.exists():
+            return p
+    return candidates[0]
+
+
+SAMPLES_DIR = _resolve_dir(
+    WORKSPACE_ROOT / "samples",
+    _HERE / "samples",
+)
+SAMPLES_DIR.mkdir(parents=True, exist_ok=True)
+
+OUTPUTS_DIR = _resolve_dir(
+    WORKSPACE_ROOT / "backend" / "outputs",
+    WORKSPACE_ROOT / "outputs",
+)
 OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
 
 PIPELINE_CACHE_VERSION = 10
@@ -102,6 +120,11 @@ async def analyze_upload(file: UploadFile = File(...)) -> dict:
     return payload
 
 
-FRONTEND_DIST = WORKSPACE_ROOT / "frontend" / "dist"
-if FRONTEND_DIST.exists():
+FRONTEND_DIST = _resolve_dir(
+    WORKSPACE_ROOT / "frontend" / "dist",
+    WORKSPACE_ROOT / "dist",
+    _HERE / "frontend" / "dist",
+    _HERE / "dist",
+)
+if FRONTEND_DIST.exists() and (FRONTEND_DIST / "index.html").exists():
     app.mount("/", StaticFiles(directory=str(FRONTEND_DIST), html=True), name="frontend")

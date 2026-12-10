@@ -3,8 +3,13 @@ import time
 from pathlib import Path
 from typing import Dict, Any, List, Tuple
 
-WORKSPACE_ROOT = Path(__file__).resolve().parent.parent
-MODELS_CACHE = WORKSPACE_ROOT / "backend" / ".models_cache"
+_HERE = Path(__file__).resolve().parent
+WORKSPACE_ROOT = _HERE.parent if _HERE.name == "backend" else _HERE
+MODELS_CACHE = (
+    WORKSPACE_ROOT / "backend" / ".models_cache"
+    if (WORKSPACE_ROOT / "backend").exists()
+    else WORKSPACE_ROOT / ".models_cache"
+)
 MODELS_CACHE.mkdir(parents=True, exist_ok=True)
 os.environ.setdefault("HF_HOME", str(MODELS_CACHE / "hf"))
 os.environ.setdefault("TORCH_HOME", str(MODELS_CACHE / "torch"))
@@ -202,8 +207,15 @@ class UnderwaterMaskEngine:
         self.marine_clf = mobilenet_v3_large(weights=m_weights).to(self.device).eval()
         self.marine_preprocess = m_weights.transforms()
 
-        yoloe_path = MODELS_CACHE / "yoloe-11s-seg-pf.pt"
-        if yoloe_path.exists():
+        yoloe_candidates = [
+            MODELS_CACHE / "yoloe-11s-seg-pf.pt",
+            WORKSPACE_ROOT / "backend" / ".models_cache" / "yoloe-11s-seg-pf.pt",
+            WORKSPACE_ROOT / ".models_cache" / "yoloe-11s-seg-pf.pt",
+            WORKSPACE_ROOT / "yoloe-11s-seg-pf.pt",
+            _HERE / "yoloe-11s-seg-pf.pt",
+        ]
+        yoloe_path = next((p for p in yoloe_candidates if p.exists()), None)
+        if yoloe_path is not None:
             os.environ.setdefault("YOLO_CONFIG_DIR", str(MODELS_CACHE))
             from ultralytics import YOLOE
             self.yoloe_model = YOLOE(str(yoloe_path))
