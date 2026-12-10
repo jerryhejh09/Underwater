@@ -1,3 +1,14 @@
+---
+title: AquaStrobe AI
+emoji: 🌊
+colorFrom: blue
+colorTo: cyan
+sdk: docker
+app_port: 7860
+pinned: false
+short_description: AI 5-layer semantic underwater virtual strobe studio
+---
+
 # AquaStrobe AI — Underwater Virtual Strobe & Semantic Grading Studio
 
 <p align="center">

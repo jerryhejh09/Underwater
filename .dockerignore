@@ -1,0 +1,21 @@
+# Git & IDE
+.git
+.gitignore
+.DS_Store
+.idea
+.vscode
+
+# Python local env & runtime artifacts
+backend/.venv
+backend/__pycache__
+backend/.models_cache
+backend/outputs
+backend/render_compare.py
+backend/test_sample.py
+backend/test_suite.py
+*.pyc
+*.log
+
+# Frontend local deps & build
+frontend/node_modules
+frontend/dist
