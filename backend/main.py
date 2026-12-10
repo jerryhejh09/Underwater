@@ -86,6 +86,37 @@ def health() -> dict:
     return {"status": "ok", "version": PIPELINE_CACHE_VERSION, "device": str(engine.device)}
 
 
+@app.get("/config")
+def studio_gradio_config() -> dict:
+    """Compatibility health-check stub for ModelScope Studio (sdk=gradio) gateway."""
+    return {
+        "components": [],
+        "css": None,
+        "dependencies": [],
+        "enable_api": True,
+        "mode": "blocks",
+        "theme": "default",
+        "version": "5.4.0",
+    }
+
+
+@app.get("/info")
+def studio_gradio_info() -> dict:
+    """Compatibility info stub for ModelScope Studio gateway."""
+    return {
+        "mode": "api",
+        "named_endpoints": {},
+        "unnamed_endpoints": {},
+    }
+
+
+@app.post("/invoke")
+@app.get("/invoke")
+def studio_fc_invoke() -> dict:
+    """Compatibility warmup endpoint for Alibaba Cloud FC runtime."""
+    return {"status": "ok", "version": PIPELINE_CACHE_VERSION}
+
+
 @app.get("/api/sample")
 def get_builtin_sample() -> dict:
     sample_raw = SAMPLES_DIR / "sample_raw.png"
