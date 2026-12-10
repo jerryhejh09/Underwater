@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 from pathlib import Path
 from fastapi import FastAPI, File, UploadFile, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -86,30 +87,6 @@ def health() -> dict:
     return {"status": "ok", "version": PIPELINE_CACHE_VERSION, "device": str(engine.device)}
 
 
-@app.get("/config")
-def studio_gradio_config() -> dict:
-    """Compatibility health-check stub for ModelScope Studio (sdk=gradio) gateway."""
-    return {
-        "components": [],
-        "css": None,
-        "dependencies": [],
-        "enable_api": True,
-        "mode": "blocks",
-        "theme": "default",
-        "version": "5.4.0",
-    }
-
-
-@app.get("/info")
-def studio_gradio_info() -> dict:
-    """Compatibility info stub for ModelScope Studio gateway."""
-    return {
-        "mode": "api",
-        "named_endpoints": {},
-        "unnamed_endpoints": {},
-    }
-
-
 @app.post("/invoke")
 @app.get("/invoke")
 def studio_fc_invoke() -> dict:
@@ -158,4 +135,6 @@ FRONTEND_DIST = _resolve_dir(
     _HERE / "dist",
 )
 if FRONTEND_DIST.exists() and (FRONTEND_DIST / "index.html").exists():
-    app.mount("/", StaticFiles(directory=str(FRONTEND_DIST), html=True), name="frontend")
+    app.mount("/studio", StaticFiles(directory=str(FRONTEND_DIST), html=True), name="frontend-studio")
+    if os.environ.get("AQUASTROBE_USE_GRADIO") != "1":
+        app.mount("/", StaticFiles(directory=str(FRONTEND_DIST), html=True), name="frontend")
