@@ -14,3 +14,6 @@ backend/outputs/
 frontend/node_modules/
 frontend/dist/
 *.log
+
+# ModelScope Studio upload bundle
+modelscope_upload/
