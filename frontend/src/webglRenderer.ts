@@ -371,65 +371,77 @@ vec3 gradePixel(vec2 uv) {
   // Subtle micro-clarity without crushing midtones (gamma max 1.08 instead of 1.22!)
   water = pow(clamp(water, 0.0, 1.15), vec3(1.0 + 0.07 * dehazeAmt));
 
-  // Clean HSL-style Green-to-Crystal-Blue rotation (turns murky green Belize water into clear turquoise/sapphire!)
+  // Clean HSL-style Green-to-Crystal-Blue rotation + Depth-Driven Hue Shift (Martin Zapanta signature!):
+  // Upper water stays luminous turquoise-sapphire (G/B ~0.78-0.86), deep abyss shifts purer indigo-blue (G/B ~0.62-0.66)!
   float greenExcess = clamp(u_greenCast * 1.4, 0.0, 0.85);
   float hueStrength = clamp(u_oceanHue * 0.78 + greenExcess * 0.35, 0.0, 1.0);
-  // Target G/B ratio: 0.88 = Maldives crystal aqua, 0.72 = deep sapphire blue
-  float targetGB = mix(0.88, 0.70, clamp(u_oceanHue * 0.85, 0.0, 1.0));
+  float abyssShift = smoothstep(0.15, 0.96, uv.y) * clamp(u_abyssalGradient, 0.0, 1.15);
+  float targetGBTop = mix(0.88, 0.76, clamp(u_oceanHue * 0.85, 0.0, 1.0));
+  float targetGBBot = mix(0.76, 0.62, clamp(u_oceanHue * 0.90, 0.0, 1.0));
+  float targetGB = mix(targetGBTop, targetGBBot, abyssShift);
   float waterEnergy = max(water.b, water.g * 0.92);
-  float cleanB = mix(water.b, waterEnergy * mix(1.03, 1.10, clamp(u_oceanHue, 0.0, 1.0)), hueStrength * 0.85);
-  float cleanG = mix(water.g, cleanB * targetGB, hueStrength * 0.88);
-  float cleanR = water.r * mix(0.92, 0.60, clamp(u_oceanHue * 0.72, 0.0, 1.0));
+  float cleanB = mix(water.b, waterEnergy * mix(1.03, 1.09, clamp(u_oceanHue, 0.0, 1.0)), hueStrength * 0.85);
+  float cleanG = mix(water.g, cleanB * targetGB, hueStrength * 0.90);
+  float cleanR = water.r * mix(0.92, 0.56, clamp(u_oceanHue * 0.75 + abyssShift * 0.15, 0.0, 1.0));
   water = vec3(cleanR, cleanG, cleanB);
 
-  // Adaptive dark-photo protection + luminous top-to-deep ocean gradient (top=1.06 bright glass, bottom=0.60 deep)
+  // Adaptive dark-photo protection + luminous top-to-deep ocean gradient (top=1.04 bright glass -> bottom=0.38..0.60 abyss)
   float darkProtect = smoothstep(0.16, 0.42, min(u_sceneLuma, wLum));
-  float effectiveEv = u_ambientEv < 0.0 ? u_ambientEv * mix(0.40, 0.88, darkProtect) : u_ambientEv;
+  float effectiveEv = u_ambientEv < 0.0 ? u_ambientEv * mix(0.45, 0.95, darkProtect) : u_ambientEv;
   float shutterGain = exp2(effectiveEv);
-  float verticalDepth = mix(1.0, mix(1.06, 0.58, smoothstep(0.06, 0.98, uv.y)), clamp(u_abyssalGradient, 0.0, 1.20));
+  float abyssFloor = mix(0.62, 0.34, clamp((u_abyssalGradient - 0.35) * 1.4, 0.0, 1.0));
+  float verticalDepth = mix(1.0, mix(1.04, abyssFloor, smoothstep(0.08, 0.98, uv.y)), clamp(u_abyssalGradient, 0.0, 1.20));
   water = water * shutterGain * verticalDepth;
 
   // Gently smooth fine particulate/noise in pure open water so the sharp subject POPS off the page!
   float openWaterSmooth = smoothstep(0.60, 0.92, waterMask);
   water = max(vec3(0.0), water - vec3(highFreqDetail * 0.22 * openWaterSmooth));
 
-  // Subject-First Visual Hierarchy Multipliers (主角最亮最抓眼、背景清澈退远)
-  float diverHeroBoost  = (u_heroMode == 0) ? 1.12 : 1.02;
+  // Subject-First Visual Hierarchy Multipliers (克制自然的主角提亮，避免小人物过曝像贴纸!)
+  float diverHeroBoost  = (u_heroMode == 0) ? mix(1.04, 1.10, clamp(1.0 + effectiveEv * 0.8, 0.0, 1.0)) : 1.00;
   float marineHeroBoost = (u_heroMode == 1) ? 1.14 : (u_heroMode == 0 ? 0.95 : 1.04);
-  float reefHeroBoost   = (u_heroMode == 2) ? 1.14 : (u_heroMode == 0 ? 0.98 : 1.04);
+  float reefHeroBoost   = (u_heroMode == 2) ? 1.14 : (u_heroMode == 0 ? 0.94 : 1.04);
 
   // =========================================================================
-  // 2. BARE SKIN LAYER (人物裸露皮肤：通透自然肤色 + 暗部补光 + 柔和防过曝)
+  // 2. BARE SKIN LAYER (真实水下肤色 + 环境水色阴影融合 Ambient Water Wrap，彻底消除抠图贴纸感!)
   // =========================================================================
   float cleanSkinLum = max(0.0, autoLum - 0.07 * wLum * dehazeAmt) / max(0.38, 1.0 - 0.07 * wLum * dehazeAmt);
-  // Shadow lift for backlit/green-water skin + sculpted contrast on midtones
-  float liftedSkin = pow(clamp(cleanSkinLum, 0.0, 1.0), mix(0.88, 1.06, darkProtect) + 0.24 * u_skinContrast);
-  float sculptedLum = clamp(liftedSkin * 0.82 + 0.18 * smoothstep(0.16, 0.92, cleanSkinLum), 0.0, 1.05);
-  sculptedLum = clamp(sculptedLum + highFreqDetail * (0.48 + 0.28 * u_skinContrast), 0.0, 1.08);
-  sculptedLum = sculptedLum / (1.0 + 0.16 * sculptedLum);
+  float liftedSkin = pow(clamp(cleanSkinLum, 0.0, 1.0), mix(0.92, 1.14, darkProtect) + 0.28 * u_skinContrast);
+  float sculptedLum = clamp(liftedSkin * 0.84 + 0.16 * smoothstep(0.18, 0.94, cleanSkinLum), 0.0, 1.02);
+  sculptedLum = clamp(sculptedLum + highFreqDetail * (0.46 + 0.28 * u_skinContrast), 0.0, 1.04);
+  // Smooth filmic highlight rolloff so shoulders/forearms look naturally underwater-lit, never chalky white!
+  sculptedLum = sculptedLum / (1.0 + 0.24 * sculptedLum);
 
   float residualWarmth = clamp((raw.r / max(lumCenter, 0.08)) - 0.22, -0.05, 0.20);
   vec3 fairTone = vec3(1.10, 0.95, 0.89);
-  vec3 shadowBronze = vec3(1.22, 0.90, 0.78);
-  vec3 highlightBronze = vec3(1.12, 0.96, 0.90);
-  vec3 bronzeTone = mix(shadowBronze, highlightBronze, smoothstep(0.18, 0.68, sculptedLum));
+  vec3 shadowBronze = vec3(1.20, 0.89, 0.77);
+  vec3 highlightBronze = vec3(1.11, 0.96, 0.90);
+  vec3 bronzeTone = mix(shadowBronze, highlightBronze, smoothstep(0.20, 0.70, sculptedLum));
   vec3 skinTint = mix(fairTone, bronzeTone, clamp(u_skinWarmth * 0.82, 0.0, 1.20));
   skinTint.r += residualWarmth * 0.14;
 
-  float skinExposure = mix(0.98, 0.86, clamp(-effectiveEv * 0.45, 0.0, 1.0)) * diverHeroBoost;
+  // Match skin exposure naturally to ambient shutter (Martin Zapanta: restrained bronze in moody deep water!)
+  float skinExposure = mix(0.92, 0.74, clamp(-effectiveEv * 0.85, 0.0, 1.0)) * diverHeroBoost;
   vec3 strobeSkin = sculptedLum * skinTint * skinExposure * (0.58 + 0.42 * u_skinStrobe);
+  // Ambient Water Wrap: blend 12%..26% real ambient water light into skin shadows & silhouette edges
+  // so the diver physically lives INSIDE the water column instead of looking pasted on!
+  float skinShadowFactor = 1.0 - smoothstep(0.14, 0.52, sculptedLum);
+  float skinEdgeFactor = 1.0 - smoothstep(0.42, 0.90, skinMask);
+  float ambientWrap = clamp(0.04 + 0.10 * skinShadowFactor + 0.14 * skinEdgeFactor, 0.0, 0.30);
+  strobeSkin = mix(strobeSkin, water * 1.15, ambientWrap);
   vec3 skinFinal = mix(water, strobeSkin, clamp(u_skinStrobe, 0.0, 1.0));
 
   // =========================================================================
-  // 3. ANY-COLOR WETSUIT & DIVE GEAR LAYER (暗部细节保护：黑潜服看清褶皱装备，彩潜服还原鲜活)
+  // 3. ANY-COLOR WETSUIT & DIVE GEAR LAYER (暗部细节保护：黑潜服看清褶皱装备，暗调模式下沉稳墨黑不发灰)
   // =========================================================================
   float suitHaze = 0.09 * wLum * dehazeAmt;
   vec3 dehazedSuit = max(vec3(0.0), (stretched - veil * 1.05) / max(vec3(0.32), 1.0 - veil * 1.05));
   float suitLum = max(0.0, autoLum - suitHaze) / max(0.34, 1.0 - suitHaze);
 
-  // Shadow-preserving curve: rich velvety black wetsuit WITH crisp visible gear/folds (never dead black!)
-  float darkSuitToe = pow(clamp(suitLum, 0.0, 1.0), 1.08 + 0.18 * u_suitRestore);
-  float shadowLiftSuit = darkSuitToe * 0.74 + smoothstep(0.02, 0.25, suitLum) * 0.055;
+  // Rich velvety black in moody presets (ev < -0.45), lifted shadow detail in bright crystal presets!
+  float moodySuitFactor = clamp(-effectiveEv * 1.15, 0.0, 1.0);
+  float darkSuitToe = pow(clamp(suitLum, 0.0, 1.0), mix(1.08, 1.55, moodySuitFactor) + 0.18 * u_suitRestore);
+  float shadowLiftSuit = darkSuitToe * mix(0.74, 0.42, moodySuitFactor) + smoothstep(0.02, 0.25, suitLum) * mix(0.055, 0.012, moodySuitFactor);
   float brightSuitCurve = pow(clamp(suitLum, 0.0, 1.0), 0.94);
   float isBrightSuit = smoothstep(wLum * 0.72, wLum * 1.25, lumCenter);
   float balancedSuitLum = mix(shadowLiftSuit, brightSuitCurve * 0.98, isBrightSuit);
@@ -530,11 +542,15 @@ vec3 gradePixel(vec2 uv) {
   if (u_reefVibrance >= 0.0) {
     litReef = mix(neutralStone, coralRestored, clamp(u_reefVibrance, 0.0, 1.25));
   } else {
+    // Martin Zapanta Grand-Scale Slate Cliff: strip green/yellow distraction, keep crisp cool slate-blue stone!
     float gray = dot(neutralStone, vec3(0.299, 0.587, 0.114));
-    litReef = mix(neutralStone, vec3(gray) * vec3(0.88, 0.97, 1.07), clamp(-u_reefVibrance * 1.3, 0.0, 0.85));
+    float slateMix = clamp(-u_reefVibrance * 2.2, 0.0, 0.96);
+    float cliffDepthDarken = mix(0.88, 0.52, clamp(-effectiveEv * 0.95, 0.0, 1.0));
+    vec3 slateStone = vec3(gray) * vec3(0.72, 0.90, 1.08) * cliffDepthDarken * mix(1.0, verticalDepth, 0.55);
+    litReef = mix(neutralStone, slateStone, slateMix);
   }
 
-  vec3 deepAmbientRock = mix(water * 0.95, neutralStone * vec3(0.72, 0.92, 1.12), 0.50);
+  vec3 deepAmbientRock = mix(water * 0.88, neutralStone * vec3(0.56, 0.80, 1.05) * verticalDepth, 0.35);
   vec3 reefTarget = mix(deepAmbientRock, litReef, clamp(nearWeight * 0.68 + 0.32, 0.0, 1.0));
   vec3 reefFinal = mix(water, reefTarget, clamp(u_reefNeutralize, 0.0, 1.0));
 

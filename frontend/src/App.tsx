@@ -116,6 +116,16 @@ export function App() {
           }
         );
         setScene(data);
+        // Smart Scale-Aware Auto-Preset on initial sample load:
+        // Small diver (<3.5%) inside a vast cliff/ocean scene -> Martin Zapanta Grand-Scale aesthetic!
+        const sampleDiverPct = (data.diagnostics.coverage.skin_pct ?? 0) + (data.diagnostics.coverage.suit_pct ?? data.diagnostics.coverage.wetsuit_pct ?? 0);
+        if (sampleDiverPct > 0.3 && sampleDiverPct < 3.8 && (data.diagnostics.coverage.reef_pct > 15.0 || data.diagnostics.coverage.water_pct > 85.0)) {
+          const mz = PRESETS.find((p) => p.id === 'cinematic_freedive');
+          if (mz) {
+            setActivePresetId(mz.id);
+            setParams({ ...mz.params });
+          }
+        }
         setLoadingText(null);
       } catch (err: any) {
         setErrorMsg(err.message || '加载样片失败');
@@ -361,13 +371,24 @@ export function App() {
         }
       );
       setScene(data);
-      // Auto-select Pelagic Giant preset if significant marine life (>2%) is present with no reef!
-      if ((data.diagnostics.coverage.marine_pct ?? 0) > 2.0 && data.diagnostics.coverage.reef_pct < 3.0) {
-        const pelagic = PRESETS.find((p) => p.id === 'pelagic_giant');
-        if (pelagic) {
-          setActivePresetId(pelagic.id);
-          setParams({ ...pelagic.params });
-        }
+      // Smart Scale-Aware Auto-Preset Selection:
+      // 1) Small diver (<3.8%) + vast cliff/ocean background -> Martin Zapanta Grand-Scale moody blue
+      // 2) Open-water marine giants (>2% marine, <3% reef) -> Pelagic Giant
+      // 3) Close-up reef / turtle / tropical fish / normal portrait -> Crystal Natural
+      const diverPct = (data.diagnostics.coverage.skin_pct ?? 0) + (data.diagnostics.coverage.suit_pct ?? data.diagnostics.coverage.wetsuit_pct ?? 0);
+      const marinePct = data.diagnostics.coverage.marine_pct ?? 0;
+      const reefPct = data.diagnostics.coverage.reef_pct ?? 0;
+      const waterPct = data.diagnostics.coverage.water_pct ?? 0;
+      let autoPresetId = 'crystal_natural';
+      if (marinePct > 2.0 && reefPct < 3.0) {
+        autoPresetId = 'pelagic_giant';
+      } else if (diverPct > 0.3 && diverPct < 3.8 && (reefPct > 15.0 || waterPct > 85.0)) {
+        autoPresetId = 'cinematic_freedive';
+      }
+      const chosen = PRESETS.find((p) => p.id === autoPresetId);
+      if (chosen) {
+        setActivePresetId(chosen.id);
+        setParams({ ...chosen.params });
       }
       if (!data.referenceUrl && compareMode === 1) {
         setCompareMode(0);
