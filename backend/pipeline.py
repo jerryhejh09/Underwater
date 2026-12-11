@@ -242,18 +242,18 @@ class UnderwaterMaskEngine:
             return empty, empty.copy(), 0, []
 
         MARINE_KW = (
-            "fish", "shark", "whale", "dolphin", "manta", "stingray", "turtle",
+            "fish", "shark", "whale", "dolphin", "manta", "stingray", "turtle", "tortoise",
             "jellyfish", "octopus", "squid", "crab", "lobster", "dugong", "manatee",
             "eel", "seahorse", "starfish", "salmon", "tuna", "trout", "herring",
             "sardine", "mackerel", "barracuda", "carp", "snapper", "grouper",
-            "marine mammal", "sea animal",
+            "marine mammal", "sea animal", "creature",
         )
         MARINE_BAN = (
             "boat", "net", "pole", "market", "man", "bowl", "pond", "dish", "plate",
             "food", "hook", "rod", "village", "array", "tray", "spray", "crayon",
             "gray", "portrait", "x-ray", "seal",
         )
-        PERSON_KW = ("person", "diver", "swimmer", "human", "wetsuit", "swimwear", "bikini", "scuba")
+        PERSON_KW = ("person", "diver", "swimmer", "human", "wetsuit", "swimwear", "bikini", "scuba", "snorkeler")
 
         res = self.yoloe_model.predict(
             raw_rgb[:, :, ::-1],
@@ -278,11 +278,39 @@ class UnderwaterMaskEngine:
         confs = res.boxes.conf.cpu().numpy()
         boxes_xyxy = res.boxes.xyxy.cpu().numpy()
 
+        # Pass 1: collect all person detections first so overlapping marine hallucinations (e.g. snorkeler torso -> whale shark) are suppressed
+        # Also count confident fish detections to distinguish dense fish schools (allow low-conf fish >= 0.08) from sparse scenes (require >= 0.22)
+        confident_marine_hits = 0
+        for cid, conf in zip(cls_ids, confs):
+            lbl = str(self.yoloe_model.names[cid]).lower()
+            if any(k in lbl for k in MARINE_KW) and not any(b in lbl for b in MARINE_BAN) and conf >= 0.18:
+                confident_marine_hits += 1
+        min_marine_conf = 0.07 if confident_marine_hits >= 5 else 0.24
+
+        for idx, (cid, conf, box) in enumerate(zip(cls_ids, confs, boxes_xyxy)):
+            lbl = str(self.yoloe_model.names[cid]).lower()
+            is_person = any(k in lbl for k in PERSON_KW) and ("fisherman" not in lbl)
+            if not is_person or conf < 0.22:
+                continue
+            x1, y1, x2, y2 = [int(v) for v in box]
+            bw, bh = max(1, x2 - x1), max(1, y2 - y1)
+            if self._is_corner_ui_badge(x1, y1, bw, bh, w, h):
+                continue
+            if max(bw, bh) / float(max(min(bw, bh), 1)) > 8.0:
+                continue
+            m_r = cv2.resize(masks_np[idx].astype(np.float32), (w, h), interpolation=cv2.INTER_LINEAR)
+            if np.any(ui_mask):
+                m_r = m_r * (~ui_mask).astype(np.float32)
+            if int((m_r > 0.45).sum()) >= 35:
+                person_mask = np.maximum(person_mask, m_r)
+
+        img_f_y = raw_rgb.astype(np.float32) / 255.0
+        lum_y = 0.18 * img_f_y[:, :, 0] + 0.54 * img_f_y[:, :, 1] + 0.28 * img_f_y[:, :, 2]
+
         for idx, (cid, conf, box) in enumerate(zip(cls_ids, confs, boxes_xyxy)):
             lbl = str(self.yoloe_model.names[cid]).lower()
             is_marine = any(k in lbl for k in MARINE_KW) and not any(b in lbl for b in MARINE_BAN)
-            is_person = any(k in lbl for k in PERSON_KW) and ("fisherman" not in lbl)
-            if not is_marine and not is_person:
+            if not is_marine or conf < min_marine_conf:
                 continue
 
             x1, y1, x2, y2 = [int(v) for v in box]
@@ -297,29 +325,36 @@ class UnderwaterMaskEngine:
             if np.any(ui_mask):
                 m_r = m_r * (~ui_mask).astype(np.float32)
             m_bin = m_r > 0.45
-            if int(m_bin.sum()) < 35:
+            m_area = int(m_bin.sum())
+            if m_area < 35:
                 continue
 
-            if is_marine:
-                # Reject rocky cliffs/reefs mislabeled as marine unless clearly fish/shark/whale outside terrain
-                if float(ade_terrain[m_bin].mean()) > 0.52:
-                    continue
-                marine_mask = np.maximum(marine_mask, m_r)
-                marine_count += 1
-                if "shark" in lbl:
-                    sp = "鲨鱼"
-                elif "whale" in lbl or "dolphin" in lbl:
-                    sp = "鲸豚"
-                elif "turtle" in lbl:
-                    sp = "海龟"
-                elif "ray" in lbl or "manta" in lbl:
-                    sp = "蝠鲼/鳐鱼"
-                else:
-                    sp = "鱼群"
-                if sp not in species_set:
-                    species_set.append(sp)
-            elif is_person and conf >= 0.22:
-                person_mask = np.maximum(person_mask, m_r)
+            # Reject marine hallucinations overlapping an already detected diver/snorkeler
+            if float((person_mask[m_bin] > 0.35).mean()) > 0.30:
+                continue
+            # Reject small bright circular bokeh / air bubbles mislabeled as fish
+            if m_area < int(0.012 * h * w) and conf < 0.45 and float(lum_y[m_bin].mean()) > 0.65:
+                continue
+
+            # Reject rocky cliffs/reefs mislabeled as marine (allow bottom-resting turtles/rays/creatures up to terr=0.88)
+            is_benthic_animal = any(k in lbl for k in ("turtle", "tortoise", "ray", "manta", "manatee", "creature", "octopus"))
+            terr_limit = 0.88 if is_benthic_animal else 0.52
+            if float(ade_terrain[m_bin].mean()) > terr_limit:
+                continue
+            marine_mask = np.maximum(marine_mask, m_r)
+            marine_count += 1
+            if "shark" in lbl:
+                sp = "鲨鱼"
+            elif "whale" in lbl or "dolphin" in lbl:
+                sp = "鲸豚"
+            elif "turtle" in lbl:
+                sp = "海龟"
+            elif "ray" in lbl or "manta" in lbl:
+                sp = "蝠鲼/鳐鱼"
+            else:
+                sp = "鱼群"
+            if sp not in species_set:
+                species_set.append(sp)
 
         return marine_mask, person_mask, marine_count, species_set
 
@@ -1148,6 +1183,14 @@ class UnderwaterMaskEngine:
                     continue
                 anat = {}
                 is_human_diver = False
+            elif marine_prob >= 0.55 and yoloe_p_mean < 0.35:
+                # High-confidence ImageNet marine animal (e.g. blue shark 0.79, blue whale 0.78, turtle 0.75):
+                # ADE20K has no shark/whale class and dumps pelagic silhouettes into 'person', so trust MobileNetV3!
+                anat = {}
+                is_human_diver = False
+            elif marine_prob >= 0.35 and ade_p_mean < 0.12 and yoloe_p_mean < 0.15:
+                anat = {}
+                is_human_diver = False
             elif marine_prob >= 0.30 and ade_p_mean < 0.08 and g_fg_mean < 0.30:
                 anat = {}
                 is_human_diver = False
@@ -1161,6 +1204,9 @@ class UnderwaterMaskEngine:
                 if yoloe_m_mean > 0.62 and yoloe_p_mean < 0.10 and ade_p_mean < 0.05:
                     # Candidate is heavily inside a YOLOE fish mask -> require strong human anatomy so jackfish never get orange skin!
                     is_human_diver = (anatomy_sum >= 0.22) and (limbs_shoes_m >= 0.14)
+                elif area < int(0.004 * h * w) and marine_prob >= 0.20 and yoloe_p_mean < 0.15:
+                    # Tiny fin-tip fragment on a fish/marine close-up should not spawn a fake diver
+                    is_human_diver = (anatomy_sum >= 0.24) and (limbs_shoes_m >= 0.14)
                 else:
                     is_human_diver = (anatomy_sum >= 0.085) and (limbs_shoes_m >= min_limbs)
 
@@ -1275,7 +1321,12 @@ class UnderwaterMaskEngine:
                 cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)),
             ).astype(np.float32)
             ys_norm = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
-            surface_glare_b = (ys_norm < 0.32) & (img_lum > 0.62) & (img_f[:, :, 2] >= img_f[:, :, 0] - 0.04)
+            # Smooth vertical attenuation near sunlit surface (never a hard horizontal binary cliff across bright sand!)
+            surface_glare_soft = (
+                np.clip((0.30 - ys_norm) / 0.16, 0.0, 1.0)
+                * np.clip((img_lum - 0.58) / 0.14, 0.0, 1.0)
+                * (img_f[:, :, 2] >= img_f[:, :, 0] - 0.04).astype(np.float32)
+            )
             depth_sal = np.clip((depth_refined - float(np.percentile(depth_refined[~ui_mask], 55))) / 0.28, 0.0, 1.0)
             dev_sal = np.clip((water_dev - 0.060) / 0.085, 0.0, 1.0)
             sal_map = (
@@ -1283,12 +1334,13 @@ class UnderwaterMaskEngine:
                 * dev_sal
                 * (bubble_density_map < 0.025).astype(np.float32)
                 * (ade_ripple_noise < 0.25).astype(np.float32)
-                * (~surface_glare_b).astype(np.float32)
+                * (1.0 - surface_glare_soft)
                 * (occupied_a < 0.25).astype(np.float32)
                 * (diver_halo < 0.5).astype(np.float32)
                 * (~ui_mask).astype(np.float32)
             )
-            sal_union = (sal_map > 0.20) | ((ade_terrain > 0.32) & (occupied_a < 0.25) & (~ui_mask) & (~surface_glare_b))
+            # Only segment depth+deviation salient foreground entities (never union flat terrain/sand/blurry coral sheets!)
+            sal_union = sal_map > 0.22
             sal_bin = cv2.morphologyEx(
                 sal_union.astype(np.uint8), cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
             )
@@ -1296,7 +1348,7 @@ class UnderwaterMaskEngine:
             sal_cands: List[Dict[str, Any]] = []
             for si in range(1, n_s):
                 sx, sy, sbw, sbh, sarea = s_stats[si]
-                if sarea < max(200, int(0.004 * h * w)):
+                if sarea < max(200, int(0.004 * h * w)) or sarea > int(0.55 * h * w):
                     continue
                 if self._is_corner_ui_badge(sx, sy, sbw, sbh, w, h):
                     continue
@@ -1430,12 +1482,24 @@ class UnderwaterMaskEngine:
 
         elapsed_ms = int(round((time.time() - t0) * 1000))
 
+        diver_area_ratio = float(total_diver.mean())
+        marine_area_ratio = float(marine_mask.mean())
+        reef_area_ratio = float(reef_mask.mean())
+        if diver_count > 0 and (diver_area_ratio >= 0.005 or marine_area_ratio < diver_area_ratio * 4.0):
+            hero_subject = "diver"
+        elif marine_area_ratio > 0.02:
+            hero_subject = "marine"
+        elif reef_area_ratio > 0.05:
+            hero_subject = "reef"
+        else:
+            hero_subject = "water"
+
         return {
             "mask_pack": mask_pack,
             "aux_pack": aux_pack,
             "diagnostics": {
-                "pipeline_version": 10,
-                "hero_subject": ("diver" if diver_count > 0 else ("marine" if float(marine_mask.mean()) > 0.02 else ("reef" if float(reef_mask.mean()) > 0.05 else "water"))),
+                "pipeline_version": 11,
+                "hero_subject": hero_subject,
                 "scene_luma": round(float((0.18 * img_f[:, :, 0] + 0.54 * img_f[:, :, 1] + 0.28 * img_f[:, :, 2])[~ui_mask].mean()), 3),
                 "width": w,
                 "height": h,
