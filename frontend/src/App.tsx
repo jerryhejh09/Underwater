@@ -31,6 +31,10 @@ interface Diagnostics {
   water_rgb: number[];
   hero_subject?: 'diver' | 'marine' | 'reef' | 'water';
   scene_luma?: number;
+  luma_p02?: number;
+  luma_p50?: number;
+  luma_p98?: number;
+  green_cast?: number;
   detected_summary?: string;
   coverage: {
     skin_pct: number;
@@ -104,7 +108,12 @@ export function App() {
           data.referenceUrl,
           data.diagnostics.water_rgb,
           data.diagnostics.scene_luma,
-          data.diagnostics.hero_subject
+          data.diagnostics.hero_subject,
+          {
+            lumaP02: data.diagnostics.luma_p02,
+            lumaP98: data.diagnostics.luma_p98,
+            greenCast: data.diagnostics.green_cast,
+          }
         );
         setScene(data);
         setLoadingText(null);
@@ -344,7 +353,12 @@ export function App() {
         data.referenceUrl,
         data.diagnostics.water_rgb,
         data.diagnostics.scene_luma,
-        data.diagnostics.hero_subject
+        data.diagnostics.hero_subject,
+        {
+          lumaP02: data.diagnostics.luma_p02,
+          lumaP98: data.diagnostics.luma_p98,
+          greenCast: data.diagnostics.green_cast,
+        }
       );
       setScene(data);
       // Auto-select Pelagic Giant preset if significant marine life (>2%) is present with no reef!

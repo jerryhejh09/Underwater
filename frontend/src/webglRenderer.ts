@@ -36,6 +36,9 @@ uniform int u_hasRef;
 uniform vec2 u_texelSize;
 uniform vec3 u_waterRgb;        // Measured open-water ambient RGB for adaptive white-balance
 uniform float u_sceneLuma;      // Measured scene average luminance (prevents crushing already-dark photos!)
+uniform float u_lumaP02;        // Scene 2nd-percentile black floor for crystal auto-levels
+uniform float u_lumaP98;        // Scene 98th-percentile white ceiling for crystal auto-levels
+uniform float u_greenCast;      // Measured green-vs-blue water cast (>0 murky green, <0 cobalt blue)
 uniform int u_heroMode;         // 0: diver is hero (brightest!), 1: marine is hero, 2: reef is hero, 3: balanced
 uniform float u_splitPos;
 uniform int u_compareMode;      // 0: Raw vs AI, 1: AI vs Reference, 2: Full AI only
@@ -350,167 +353,193 @@ vec3 gradePixel(vec2 uv) {
   vec3 waterCast = clamp(u_waterRgb / wLum, vec3(0.22, 0.65, 0.75), vec3(0.95, 1.45, 1.65));
 
   // =========================================================================
-  // 1. AMBIENT WATER LAYER (自适应透亮水体：正常亮图保持深邃质感，仅对偏暗原片自动防死黑)
+  // 0. SCENE-ADAPTIVE AUTO-LEVELS BASE (自适应黑白场净水基底：去灰雾、提通透、绝不越调越暗)
   // =========================================================================
-  vec3 water = raw;
-  vec3 veil = u_waterRgb * 0.15 * u_dehaze;
-  water = max(vec3(0.0), (water - veil) / max(vec3(0.26), 1.0 - veil));
-  water = pow(clamp(water, 0.0, 1.0), vec3(1.0 + 0.22 * u_dehaze));
+  float dehazeAmt = clamp(u_dehaze, 0.0, 1.4);
+  float blackFloor = clamp(u_lumaP02 * 0.72, 0.0, 0.14) * min(dehazeAmt, 1.0);
+  float whiteCeil = clamp(max(u_lumaP98, blackFloor + 0.42), 0.60, 0.98);
+  float rangeScale = 1.0 / max(whiteCeil - blackFloor, 0.42);
+  // Gently anchor dynamic range (65% blend so original tonal subtlety is preserved)
+  vec3 stretched = clamp((raw - vec3(blackFloor * 0.68)) * mix(1.0, rangeScale, 0.55 * min(dehazeAmt, 1.0)), 0.0, 1.18);
+  float autoLum = 0.18 * stretched.r + 0.54 * stretched.g + 0.28 * stretched.b;
 
-  float targetGreen = mix(water.g, water.b * 0.75, clamp(u_oceanHue * 0.70, 0.0, 1.0));
-  float targetRed = water.r * mix(1.0, 0.70, clamp(u_oceanHue * 0.62, 0.0, 1.0));
-  float targetBlue = water.b * mix(1.0, 1.05, clamp(u_oceanHue * 0.50, 0.0, 1.0));
-  water = vec3(targetRed, targetGreen, targetBlue);
+  // =========================================================================
+  // 1. CRYSTAL-CLEAR LUMINOUS WATER LAYER (玻璃海通透水体：去浑绿散射雾 + 保留上层通透光感 + 柔滑降噪)
+  // =========================================================================
+  vec3 veil = u_waterRgb * (0.095 * dehazeAmt);
+  vec3 water = max(vec3(0.0), (stretched - veil) / max(vec3(0.32), 1.0 - veil));
+  // Subtle micro-clarity without crushing midtones (gamma max 1.08 instead of 1.22!)
+  water = pow(clamp(water, 0.0, 1.15), vec3(1.0 + 0.07 * dehazeAmt));
 
-  // Adaptive dark-photo protection ONLY kicks in when raw photo is genuinely dark (sceneLuma < 0.34)!
-  float darkProtect = smoothstep(0.14, 0.34, min(u_sceneLuma, wLum));
-  float effectiveEv = u_ambientEv < 0.0 ? u_ambientEv * mix(0.45, 1.0, darkProtect) : u_ambientEv;
+  // Clean HSL-style Green-to-Crystal-Blue rotation (turns murky green Belize water into clear turquoise/sapphire!)
+  float greenExcess = clamp(u_greenCast * 1.4, 0.0, 0.85);
+  float hueStrength = clamp(u_oceanHue * 0.78 + greenExcess * 0.35, 0.0, 1.0);
+  // Target G/B ratio: 0.88 = Maldives crystal aqua, 0.72 = deep sapphire blue
+  float targetGB = mix(0.88, 0.70, clamp(u_oceanHue * 0.85, 0.0, 1.0));
+  float waterEnergy = max(water.b, water.g * 0.92);
+  float cleanB = mix(water.b, waterEnergy * mix(1.03, 1.10, clamp(u_oceanHue, 0.0, 1.0)), hueStrength * 0.85);
+  float cleanG = mix(water.g, cleanB * targetGB, hueStrength * 0.88);
+  float cleanR = water.r * mix(0.92, 0.60, clamp(u_oceanHue * 0.72, 0.0, 1.0));
+  water = vec3(cleanR, cleanG, cleanB);
+
+  // Adaptive dark-photo protection + luminous top-to-deep ocean gradient (top=1.06 bright glass, bottom=0.60 deep)
+  float darkProtect = smoothstep(0.16, 0.42, min(u_sceneLuma, wLum));
+  float effectiveEv = u_ambientEv < 0.0 ? u_ambientEv * mix(0.40, 0.88, darkProtect) : u_ambientEv;
   float shutterGain = exp2(effectiveEv);
-  float verticalDepth = mix(1.0, mix(0.98, 0.42, smoothstep(0.06, 0.98, uv.y)), clamp(u_abyssalGradient, 0.0, 1.25));
+  float verticalDepth = mix(1.0, mix(1.06, 0.58, smoothstep(0.06, 0.98, uv.y)), clamp(u_abyssalGradient, 0.0, 1.20));
   water = water * shutterGain * verticalDepth;
-  // Subtle translucent midtone clarity only on dark scenes
-  water = water * mix(1.08, 1.00, darkProtect);
 
-  // Natural Subject-First Visual Hierarchy Multipliers (主角最抓眼但绝不过曝发白!)
-  float diverHeroBoost  = (u_heroMode == 0) ? 1.08 : 1.00;
-  float marineHeroBoost = (u_heroMode == 1) ? 1.10 : (u_heroMode == 0 ? 0.86 : 1.00);
-  float reefHeroBoost   = (u_heroMode == 2) ? 1.14 : (u_heroMode == 0 ? 0.94 : 1.02);
+  // Gently smooth fine particulate/noise in pure open water so the sharp subject POPS off the page!
+  float openWaterSmooth = smoothstep(0.60, 0.92, waterMask);
+  water = max(vec3(0.0), water - vec3(highFreqDetail * 0.22 * openWaterSmooth));
+
+  // Subject-First Visual Hierarchy Multipliers (主角最亮最抓眼、背景清澈退远)
+  float diverHeroBoost  = (u_heroMode == 0) ? 1.12 : 1.02;
+  float marineHeroBoost = (u_heroMode == 1) ? 1.14 : (u_heroMode == 0 ? 0.95 : 1.04);
+  float reefHeroBoost   = (u_heroMode == 2) ? 1.14 : (u_heroMode == 0 ? 0.98 : 1.04);
 
   // =========================================================================
-  // 2. BARE SKIN LAYER (人物裸露皮肤：立体古铜高光柔和不惨白，暗原片自动温和提亮)
+  // 2. BARE SKIN LAYER (人物裸露皮肤：通透自然肤色 + 暗部补光 + 柔和防过曝)
   // =========================================================================
-  float cleanSkinLum = max(0.0, lumCenter - 0.13 * wLum * u_dehaze) / max(0.32, 1.0 - 0.13 * wLum * u_dehaze);
-  // Rich sculpted bronze contrast on normal/bright photos, gentle shadow lift on genuinely dark photos
-  float skinGamma = mix(1.05, 1.28, darkProtect) + 0.38 * u_skinContrast;
-  float sculptedLum = pow(clamp(cleanSkinLum, 0.0, 1.0), skinGamma);
-  sculptedLum = clamp(sculptedLum * 0.82 + 0.18 * smoothstep(0.22, 0.95, cleanSkinLum), 0.0, 1.0);
-  sculptedLum = clamp(sculptedLum + highFreqDetail * (0.44 + 0.30 * u_skinContrast), 0.0, 1.0);
-  // Smooth filmic highlight rolloff so sunlit shoulders & forearms NEVER blow out to chalky white!
-  sculptedLum = sculptedLum / (1.0 + 0.28 * sculptedLum);
+  float cleanSkinLum = max(0.0, autoLum - 0.07 * wLum * dehazeAmt) / max(0.38, 1.0 - 0.07 * wLum * dehazeAmt);
+  // Shadow lift for backlit/green-water skin + sculpted contrast on midtones
+  float liftedSkin = pow(clamp(cleanSkinLum, 0.0, 1.0), mix(0.88, 1.06, darkProtect) + 0.24 * u_skinContrast);
+  float sculptedLum = clamp(liftedSkin * 0.82 + 0.18 * smoothstep(0.16, 0.92, cleanSkinLum), 0.0, 1.05);
+  sculptedLum = clamp(sculptedLum + highFreqDetail * (0.48 + 0.28 * u_skinContrast), 0.0, 1.08);
+  sculptedLum = sculptedLum / (1.0 + 0.16 * sculptedLum);
 
-  float residualWarmth = clamp((raw.r / max(lumCenter, 0.08)) - 0.22, -0.06, 0.20);
-  vec3 fairTone = vec3(1.12, 0.94, 0.87);
-  vec3 shadowBronze = vec3(1.25, 0.88, 0.76);
-  vec3 highlightBronze = vec3(1.13, 0.95, 0.89);
-  vec3 bronzeTone = mix(shadowBronze, highlightBronze, smoothstep(0.20, 0.68, sculptedLum));
-  vec3 skinTint = mix(fairTone, bronzeTone, clamp(u_skinWarmth * 0.84, 0.0, 1.25));
-  skinTint.r += residualWarmth * 0.16;
+  float residualWarmth = clamp((raw.r / max(lumCenter, 0.08)) - 0.22, -0.05, 0.20);
+  vec3 fairTone = vec3(1.10, 0.95, 0.89);
+  vec3 shadowBronze = vec3(1.22, 0.90, 0.78);
+  vec3 highlightBronze = vec3(1.12, 0.96, 0.90);
+  vec3 bronzeTone = mix(shadowBronze, highlightBronze, smoothstep(0.18, 0.68, sculptedLum));
+  vec3 skinTint = mix(fairTone, bronzeTone, clamp(u_skinWarmth * 0.82, 0.0, 1.20));
+  skinTint.r += residualWarmth * 0.14;
 
-  float skinExposure = mix(0.84, 0.72, clamp(-effectiveEv * 0.45, 0.0, 1.0)) * diverHeroBoost;
-  vec3 strobeSkin = sculptedLum * skinTint * skinExposure * (0.56 + 0.44 * u_skinStrobe);
+  float skinExposure = mix(0.98, 0.86, clamp(-effectiveEv * 0.45, 0.0, 1.0)) * diverHeroBoost;
+  vec3 strobeSkin = sculptedLum * skinTint * skinExposure * (0.58 + 0.42 * u_skinStrobe);
   vec3 skinFinal = mix(water, strobeSkin, clamp(u_skinStrobe, 0.0, 1.0));
 
   // =========================================================================
-  // 3. ANY-COLOR WETSUIT & DIVE GEAR LAYER (兼容黑/白/银/彩任意色潜服与脚蹼，高光绝不偏橙!)
+  // 3. ANY-COLOR WETSUIT & DIVE GEAR LAYER (暗部细节保护：黑潜服看清褶皱装备，彩潜服还原鲜活)
   // =========================================================================
-  float suitHaze = 0.18 * wLum * u_dehaze;
-  vec3 dehazedSuit = max(vec3(0.0), (raw - veil * 1.15) / max(vec3(0.28), 1.0 - veil * 1.15));
-  float suitLum = max(0.0, lumCenter - suitHaze) / max(0.28, 1.0 - suitHaze);
+  float suitHaze = 0.09 * wLum * dehazeAmt;
+  vec3 dehazedSuit = max(vec3(0.0), (stretched - veil * 1.05) / max(vec3(0.32), 1.0 - veil * 1.05));
+  float suitLum = max(0.0, autoLum - suitHaze) / max(0.34, 1.0 - suitHaze);
 
-  float darkSuitToe = pow(clamp(suitLum, 0.0, 1.0), 1.45 + 0.35 * u_suitRestore);
-  float brightSuitCurve = pow(clamp(suitLum, 0.0, 1.0), 0.98);
-  float isBrightSuit = smoothstep(wLum * 0.75, wLum * 1.30, lumCenter);
-  float balancedSuitLum = mix(darkSuitToe * 0.52, brightSuitCurve * 0.90, isBrightSuit);
-  balancedSuitLum = clamp(balancedSuitLum + highFreqDetail * 0.48, 0.012, 1.08);
+  // Shadow-preserving curve: rich velvety black wetsuit WITH crisp visible gear/folds (never dead black!)
+  float darkSuitToe = pow(clamp(suitLum, 0.0, 1.0), 1.08 + 0.18 * u_suitRestore);
+  float shadowLiftSuit = darkSuitToe * 0.74 + smoothstep(0.02, 0.25, suitLum) * 0.055;
+  float brightSuitCurve = pow(clamp(suitLum, 0.0, 1.0), 0.94);
+  float isBrightSuit = smoothstep(wLum * 0.72, wLum * 1.25, lumCenter);
+  float balancedSuitLum = mix(shadowLiftSuit, brightSuitCurve * 0.98, isBrightSuit);
+  balancedSuitLum = clamp(balancedSuitLum + highFreqDetail * 0.62, 0.02, 1.12);
 
   vec3 rawChroma = dehazedSuit / max(0.299 * dehazedSuit.r + 0.587 * dehazedSuit.g + 0.114 * dehazedSuit.b, 0.06);
-  vec3 gentleWb = vec3(rawChroma.r * 1.28, rawChroma.g * 0.94, rawChroma.b * 0.96);
+  vec3 gentleWb = vec3(rawChroma.r * 1.24, rawChroma.g * 0.95, rawChroma.b * 0.97);
   float gNorm = max(0.299 * gentleWb.r + 0.587 * gentleWb.g + 0.114 * gentleWb.b, 0.08);
   gentleWb /= gNorm;
 
-  vec3 neutralSheen = mix(vec3(0.80, 0.93, 1.06), vec3(0.95, 0.98, 1.03), isBrightSuit);
+  vec3 neutralSheen = mix(vec3(0.84, 0.94, 1.05), vec3(0.96, 0.98, 1.02), isBrightSuit);
   float nonSpec = 1.0 - smoothstep(0.68, 0.90, lumCenter);
-  float warmDye = smoothstep(0.35, 0.85, raw.r / max(raw.g, 0.08)) * nonSpec;
-  vec3 finalSuitChroma = mix(neutralSheen, clamp(gentleWb, 0.45, 1.45), warmDye * 0.80);
+  float warmDye = smoothstep(0.36, 0.84, raw.r / max(raw.g, 0.08)) * nonSpec;
+  vec3 finalSuitChroma = mix(neutralSheen, clamp(gentleWb, 0.48, 1.42), warmDye * 0.80);
 
-  float suitExposure = 0.94 * mix(1.0, diverHeroBoost, isBrightSuit * 0.65);
+  float suitExposure = 1.02 * mix(1.0, diverHeroBoost, isBrightSuit * 0.65 + 0.25);
   vec3 restoredSuit = balancedSuitLum * finalSuitChroma * suitExposure;
   vec3 suitFinal = mix(water, restoredSuit, clamp(u_suitRestore, 0.0, 1.0));
 
   // =========================================================================
-  // 4. MARINE LIFE LAYER (海洋生物独立层：像素级缝隙保蓝水 + 独立闪光银鳞金属反光 + 暖色生物保护)
+  // 4. SPECIES-AWARE LUMINOUS MARINE LIFE LAYER (冷银蓝鲨/鲸豚绝不发褐 + 暖彩海龟/热带鱼鲜活立体)
   // =========================================================================
-  float marineNear = pow(clamp(depthProx * 1.15, 0.0, 1.0), u_depthFalloff * 0.68);
-  vec3 marineDehazed = max(vec3(0.0), (raw - veil * 1.10) / max(vec3(0.25), 1.0 - veil * 1.10));
+  float marineNear = pow(clamp(depthProx * 1.15, 0.0, 1.0), u_depthFalloff * 0.58);
+  vec3 marineDehazed = max(vec3(0.0), (stretched - veil * 0.95) / max(vec3(0.30), 1.0 - veil * 0.95));
   float marineLum = 0.18 * marineDehazed.r + 0.54 * marineDehazed.g + 0.28 * marineDehazed.b;
-  // Crisp micro-contrast on fish scales, fins & eyes
-  float crispLum = clamp(marineLum + highFreqDetail * (0.95 * u_rockClarity + 0.70 * u_marineClarity), 0.0, 1.0);
+  // Crisp micro-contrast on scales, gills, eyes & fins
+  float crispLum = clamp(pow(clamp(marineLum, 0.0, 1.05), 0.96) + highFreqDetail * (1.05 * u_rockClarity + 0.80 * u_marineClarity), 0.0, 1.15);
 
-  // Per-pixel Fish Body vs Inter-Fish Open Blue Water separator:
-  // Bright sunlit cyan water has strong cyan excess ((G+B)/2 - R > 0.28) -> MUST stay pure sunlit blue!
-  // Real metallic silver fish flanks are more neutral/achromatic OR have crisp scale/body edge detail.
+  // Per-pixel Fish Body vs Inter-Fish Open Blue Water separator
   vec3 rawChromaNorm = raw / max(lumCenter, 0.06);
   float waterChromaDist = length(rawChromaNorm - waterCast);
   float cyanExcess = 0.5 * (raw.g + raw.b) - raw.r;
-  float nonCyanWater = 1.0 - smoothstep(0.18, 0.34, cyanExcess);
-  float neutralLift = smoothstep(0.12, 0.36, waterChromaDist) * (0.35 + 0.65 * nonCyanWater);
-  float scaleEdge = smoothstep(0.012, 0.045, abs(highFreqDetail));
-  float brightFlank = smoothstep(wLum * 0.85, wLum * 1.38, lumCenter) * nonCyanWater;
-  // Suppress murky dark water shadows (< 16% lum) so dark inter-fish water never gets muddy grey stains
-  float nonDarkWater = smoothstep(0.10, 0.26, marineLum);
-  float fishBodyWeight = clamp(max(neutralLift, max(brightFlank * 0.92, scaleEdge * 0.78)), 0.0, 1.0) * nonDarkWater;
+  float nonCyanWater = 1.0 - smoothstep(0.20, 0.38, cyanExcess);
+  float neutralLift = smoothstep(0.10, 0.34, waterChromaDist) * (0.42 + 0.58 * nonCyanWater);
+  float scaleEdge = smoothstep(0.010, 0.042, abs(highFreqDetail));
+  float brightFlank = smoothstep(wLum * 0.80, wLum * 1.32, lumCenter) * nonCyanWater;
+  float nonDarkWater = smoothstep(0.07, 0.22, marineLum);
+  float fishBodyWeight = clamp(max(neutralLift, max(brightFlank * 0.94, scaleEdge * 0.80)), 0.0, 1.0) * nonDarkWater;
 
-  // Warm-colored biological recovery (turtles, orange anthias, clownfish — never tint silver highlights pink!)
-  vec3 mRel = marineDehazed / max(lumCenter, 0.06);
-  float nonBlown = 1.0 - smoothstep(0.68, 0.90, lumCenter);
-  vec3 marineTrueColor = pow(crispLum, 1.08) * vec3(
-    mix(mRel.r, clamp(mRel.r / max(waterCast.r, 0.48), 0.45, 1.42), 0.58 * clamp(u_marineClarity, 0.0, 1.2) * nonBlown),
-    mix(mRel.g, mRel.g / max(waterCast.g, 0.84), 0.52 * clamp(u_marineClarity, 0.0, 1.2)),
-    mix(mRel.b, mRel.b * 0.96, 0.45 * clamp(u_marineClarity, 0.0, 1.2))
+  // Distinguish naturally WARM species (turtles, butterflyfish, clownfish) vs COOL/PELAGIC species (blue shark, whale, jackfish)!
+  float nonBlown = 1.0 - smoothstep(0.60, 0.84, lumCenter);
+  float warmSpecies = smoothstep(0.62, 0.90, raw.r / max(raw.g, 0.08)) * nonBlown;
+
+  // Warm species: clean Sea-thru depth-aware warm recovery (vibrant amber/gold/orange, never muddy!)
+  vec3 mRel = marineDehazed / max(marineLum, 0.06);
+  float km = clamp(u_marineClarity, 0.0, 1.25);
+  vec3 warmTrueColor = crispLum * vec3(
+    mix(mRel.r, clamp(mRel.r / max(waterCast.r, 0.52), 0.55, 1.48), 0.55 * km * nonBlown),
+    mix(mRel.g, mRel.g / max(waterCast.g, 0.86), 0.45 * km),
+    mix(mRel.b, mRel.b * 0.94, 0.40 * km)
   );
+  // Subtle vibrance boost on warm tropical species
+  float wGray = dot(warmTrueColor, vec3(0.299, 0.587, 0.114));
+  warmTrueColor = mix(vec3(wGray), warmTrueColor, 1.14);
 
-  // Strobe-lit Platinum-Silver Metallic Fish Sheen (modeled after real underwater strobe jackfish):
-  // Independent of ambient shutter darkening -> fast shutter darkens water while strobe makes silver flanks GLEAM!
-  float warmSpecies = smoothstep(0.52, 0.88, raw.r / max(raw.g, 0.08)) * nonBlown;
-  float silverWeight = clamp(u_marineSilver * 0.88, 0.0, 1.0) * (1.0 - warmSpecies * 0.85);
-  // High-contrast metallic S-curve: crisp dark dorsal/eye shadows + bright gleaming platinum-silver flanks
-  float sCurve = smoothstep(0.12, 0.92, crispLum);
-  float silverCore = mix(pow(crispLum, 1.15) * 0.92, sCurve * 1.18, 0.55);
-  float specularGlint = pow(smoothstep(0.30, 0.85, crispLum), 1.35) * (0.26 + 0.24 * clamp(u_marineSilver, 0.0, 1.4));
-  float silverLum = clamp(silverCore + specularGlint + highFreqDetail * (0.95 * u_marineSilver), 0.0, 1.28);
-  // Crisp cool-platinum silver tint (clean steel-blue shadows -> bright neutral-silver specular highlights, zero murky green!)
-  vec3 silverTint = mix(vec3(0.58, 0.78, 0.94), vec3(0.97, 0.99, 1.03), smoothstep(0.22, 0.68, crispLum));
-  vec3 silverMetallic = silverLum * silverTint;
+  // Cool/Pelagic species (blue shark, blue whale, manta, jackfish):
+  // NEVER force dirty red/brown into sleek oceanic blue-silver skin! Keep crisp metallic ocean silver-sapphire sheen!
+  float sCurve = smoothstep(0.08, 0.94, crispLum);
+  float silverCore = mix(crispLum * 0.96, sCurve * 1.12, 0.45);
+  float specularGlint = pow(smoothstep(0.32, 0.86, crispLum), 1.35) * (0.20 + 0.22 * clamp(u_marineSilver, 0.0, 1.4));
+  float silverLum = clamp(silverCore + specularGlint + highFreqDetail * (0.90 * u_marineSilver), 0.0, 1.24);
+  // Clean steel-sapphire shadows -> luminous neutral-silver flanks (zero brown/green cast!)
+  vec3 pelagicTint = mix(vec3(0.64, 0.82, 0.98), vec3(0.96, 0.99, 1.03), smoothstep(0.20, 0.68, crispLum));
+  vec3 pelagicNatural = mix(marineDehazed * vec3(0.95, 1.00, 1.06), silverLum * pelagicTint, clamp(0.45 + 0.50 * u_marineSilver, 0.0, 0.95));
 
-  // Keep true biological color or silver metallic ONLY on actual fish bodies; apply Hero hierarchy multiplier!
-  vec3 litMarine = mix(marineTrueColor * 0.98, silverMetallic, silverWeight) * marineHeroBoost;
+  vec3 litMarine = mix(pelagicNatural, warmTrueColor, warmSpecies) * marineHeroBoost;
   vec3 perPixelMarine = mix(water, litMarine, fishBodyWeight);
-  // Distant background fish smoothly blend into deep sapphire ocean ambient blue
-  vec3 marineDepthBlended = mix(water, perPixelMarine, clamp(marineNear * 0.78 + 0.22, 0.0, 1.0));
+  vec3 marineDepthBlended = mix(water, perPixelMarine, clamp(marineNear * 0.72 + 0.28, 0.0, 1.0));
   vec3 marineFinal = mix(water, marineDepthBlended, clamp(u_marineClarity, 0.0, 1.0));
 
   // =========================================================================
-  // 5. REEF / CLIFF / CORAL LAYER (礁石珊瑚地形辅灯 + 距离衰减)
+  // 5. VIVID & DIMENSIONAL REEF / CORAL LAYER (保暗部细节、唤醒暖色珊瑚绝不压成死黑!)
   // =========================================================================
-  float nearWeight = pow(clamp(depthProx * 1.12, 0.0, 1.0), u_depthFalloff);
-  float rockLum = max(0.0, lumCenter - 0.15 * u_dehaze) / max(0.3, 1.0 - 0.15 * u_dehaze);
-  rockLum = pow(clamp(rockLum, 0.0, 1.0), 1.38 + 0.25 * u_dehaze);
-  rockLum = clamp(rockLum + highFreqDetail * (1.25 * u_rockClarity), 0.0, 1.0);
+  float nearWeight = pow(clamp(depthProx * 1.12, 0.0, 1.0), u_depthFalloff * 0.85);
+  vec3 reefDehazed = max(vec3(0.0), (stretched - veil * 0.85) / max(vec3(0.32), 1.0 - veil * 0.85));
+  float rockLum = 0.18 * reefDehazed.r + 0.54 * reefDehazed.g + 0.28 * reefDehazed.b;
+  // Shadow-preserving clarity (gamma 1.04 instead of 1.56 so yellow brain coral & seabed stay luminous!)
+  rockLum = pow(clamp(rockLum, 0.0, 1.10), 1.04 + 0.12 * dehazeAmt);
+  rockLum = clamp(rockLum + highFreqDetail * (1.15 * u_rockClarity), 0.0, 1.12);
 
-  float rockExposure = mix(0.78, 0.62, clamp(-effectiveEv * 0.55, 0.0, 1.0)) * reefHeroBoost;
-  vec3 neutralStone = rockLum * rockExposure * vec3(0.84, 0.96, 1.05);
+  float rockExposure = mix(1.00, 0.80, clamp(-effectiveEv * 0.50, 0.0, 1.0)) * reefHeroBoost;
+  vec3 neutralStone = rockLum * rockExposure * vec3(0.88, 0.96, 1.04);
 
-  vec3 normChroma = raw / max(lumCenter, 0.06);
+  // Sea-thru depth-aware coral color restoration (proportional to actual water red-loss; NEVER tints white sand/highlights pink!)
+  vec3 rChroma = reefDehazed / max(0.18 * reefDehazed.r + 0.54 * reefDehazed.g + 0.28 * reefDehazed.b, 0.06);
+  float redDeficit = clamp((waterCast.g - waterCast.r) / max(waterCast.g, 0.15), 0.0, 1.0);
+  float nonWhiteReef = 1.0 - smoothstep(0.62, 0.86, rockLum);
+  float rGain = 1.0 + redDeficit * mix(0.28, 0.62, nearWeight) * nonWhiteReef;
   vec3 coralRestored = rockLum * rockExposure * vec3(
-    clamp(normChroma.r * 2.65 + 0.32, 0.4, 1.65),
-    clamp(normChroma.g * 0.92, 0.4, 1.25),
-    clamp(normChroma.b * 0.84, 0.4, 1.20)
+    clamp(rChroma.r * rGain, 0.45, 1.48),
+    clamp(rChroma.g * mix(0.98, 0.92, clamp(greenExcess, 0.0, 1.0)), 0.45, 1.22),
+    clamp(rChroma.b * mix(0.98, 0.92, redDeficit), 0.45, 1.18)
   );
+  float cGray = dot(coralRestored, vec3(0.299, 0.587, 0.114));
+  coralRestored = mix(vec3(cGray), coralRestored, 1.0 + 0.22 * clamp(u_reefVibrance, 0.0, 1.2));
 
   vec3 litReef;
   if (u_reefVibrance >= 0.0) {
-    litReef = mix(neutralStone, coralRestored, clamp(u_reefVibrance, 0.0, 1.35));
+    litReef = mix(neutralStone, coralRestored, clamp(u_reefVibrance, 0.0, 1.25));
   } else {
     float gray = dot(neutralStone, vec3(0.299, 0.587, 0.114));
-    litReef = mix(neutralStone, vec3(gray) * vec3(0.88, 0.98, 1.08), clamp(-u_reefVibrance * 1.4, 0.0, 0.85));
+    litReef = mix(neutralStone, vec3(gray) * vec3(0.88, 0.97, 1.07), clamp(-u_reefVibrance * 1.3, 0.0, 0.85));
   }
 
-  vec3 deepAmbientRock = mix(water * 0.88, neutralStone * vec3(0.62, 0.90, 1.18), 0.48);
-  vec3 reefTarget = mix(deepAmbientRock, litReef, clamp(nearWeight * 0.72 + 0.28, 0.0, 1.0));
+  vec3 deepAmbientRock = mix(water * 0.95, neutralStone * vec3(0.72, 0.92, 1.12), 0.50);
+  vec3 reefTarget = mix(deepAmbientRock, litReef, clamp(nearWeight * 0.68 + 0.32, 0.0, 1.0));
   vec3 reefFinal = mix(water, reefTarget, clamp(u_reefNeutralize, 0.0, 1.0));
 
   // =========================================================================
-  // 6. COMPOSITE ALL 5 SEMANTIC LAYERS + VOLUMETRIC GOD RAYS
+  // 6. COMPOSITE ALL 5 SEMANTIC LAYERS + VOLUMETRIC GOD RAYS + FILMIC POLISH
   // =========================================================================
   vec3 composite =
     water * waterMask +
@@ -523,12 +552,17 @@ vec3 gradePixel(vec2 uv) {
     // NEVER paint Tyndall light onto pure-black phone screenshot letterbox bars!
     float nonBlackBar = smoothstep(0.015, 0.055, lumCenter);
     vec3 tyndall = computeTyndallLight(uv, waterMask, depthProx) * nonBlackBar;
-    // Soft highlight-protected volumetric screen blend
-    composite += tyndall * (1.0 - clamp(composite, 0.0, 1.0) * 0.48);
+    composite += tyndall * (1.0 - clamp(composite, 0.0, 1.0) * 0.45);
   }
 
-  composite = composite / (1.0 + 0.12 * composite);
-  return clamp(composite, 0.0, 1.0);
+  // Subtle natural optical vignette to gently draw the eye toward the center/subject
+  vec2 centered = (uv - 0.5) * vec2(1.0, 0.92);
+  float vig = 1.0 - 0.12 * dot(centered, centered);
+  composite *= vig;
+
+  // Photographic Filmic Highlight Roll-off (keeps midtones sparkling & crisp, smoothly rolls off highlights > 0.82!)
+  vec3 softHi = mix(composite, 0.82 + (composite - 0.82) / (1.0 + (composite - 0.82) * 2.4), step(vec3(0.82), composite));
+  return clamp(softHi, 0.0, 1.0);
 }
 
 vec3 renderInspectOverlay(vec2 uv, vec3 graded) {
@@ -619,6 +653,9 @@ export class UnderwaterWebGLRenderer {
   private imgHeight = 1;
   private waterRgb: [number, number, number] = [0.10, 0.55, 0.72];
   private sceneLuma = 0.38;
+  private lumaP02 = 0.04;
+  private lumaP98 = 0.92;
+  private greenCast = 0.0;
   private autoHero: 'diver' | 'marine' | 'reef' | 'water' = 'diver';
 
   constructor(canvas: HTMLCanvasElement) {
@@ -710,7 +747,8 @@ export class UnderwaterWebGLRenderer {
     refUrl?: string | null,
     waterRgb?: number[],
     sceneLuma?: number,
-    autoHero?: string
+    autoHero?: string,
+    sceneStats?: { lumaP02?: number; lumaP98?: number; greenCast?: number }
   ): Promise<{ width: number; height: number }> {
     const gl = this.gl;
     const [rawImg, maskImg, auxImg, refImg] = await Promise.all([
@@ -739,6 +777,9 @@ export class UnderwaterWebGLRenderer {
     if (autoHero === 'diver' || autoHero === 'marine' || autoHero === 'reef' || autoHero === 'water') {
       this.autoHero = autoHero;
     }
+    this.lumaP02 = typeof sceneStats?.lumaP02 === 'number' ? sceneStats.lumaP02 : 0.04;
+    this.lumaP98 = typeof sceneStats?.lumaP98 === 'number' ? sceneStats.lumaP98 : 0.92;
+    this.greenCast = typeof sceneStats?.greenCast === 'number' ? sceneStats.greenCast : 0.0;
 
     this.rawTex = this.createTextureFromImage(rawImg);
     this.maskTex = this.createTextureFromImage(maskImg);
@@ -796,6 +837,9 @@ export class UnderwaterWebGLRenderer {
       this.waterRgb[2]
     );
     set1f('u_sceneLuma', this.sceneLuma);
+    set1f('u_lumaP02', this.lumaP02);
+    set1f('u_lumaP98', this.lumaP98);
+    set1f('u_greenCast', this.greenCast);
     const resolvedHero: string = params.heroFocus === 'auto' ? this.autoHero : params.heroFocus;
     const heroMap: Record<string, number> = { diver: 0, marine: 1, reef: 2, water: 3 };
     set1i('u_heroMode', heroMap[resolvedHero] ?? 3);

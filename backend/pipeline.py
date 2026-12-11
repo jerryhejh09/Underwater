@@ -1494,13 +1494,21 @@ class UnderwaterMaskEngine:
         else:
             hero_subject = "water"
 
+        valid_luma = (0.18 * img_f[:, :, 0] + 0.54 * img_f[:, :, 1] + 0.28 * img_f[:, :, 2])[~ui_mask]
+        luma_p02, luma_p50, luma_p98 = [float(v) for v in np.percentile(valid_luma, [2, 50, 98])] if valid_luma.size > 0 else [0.02, 0.45, 0.95]
+        green_cast = float(np.clip((w_rgb[1] - w_rgb[2]) / max(float(w_rgb[1] + w_rgb[2]), 0.08), -0.5, 0.8))
+
         return {
             "mask_pack": mask_pack,
             "aux_pack": aux_pack,
             "diagnostics": {
-                "pipeline_version": 11,
+                "pipeline_version": 12,
                 "hero_subject": hero_subject,
-                "scene_luma": round(float((0.18 * img_f[:, :, 0] + 0.54 * img_f[:, :, 1] + 0.28 * img_f[:, :, 2])[~ui_mask].mean()), 3),
+                "scene_luma": round(float(valid_luma.mean()) if valid_luma.size > 0 else 0.45, 3),
+                "luma_p02": round(luma_p02, 4),
+                "luma_p50": round(luma_p50, 4),
+                "luma_p98": round(luma_p98, 4),
+                "green_cast": round(green_cast, 4),
                 "width": w,
                 "height": h,
                 "inference_ms": elapsed_ms,
