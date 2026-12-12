@@ -1,0 +1,89 @@
+name: Sync & Deploy to ModelScope Studio
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+jobs:
+  deploy-modelscope:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout GitHub Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build Frontend Production Bundle
+        working-directory: frontend
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+
+      - name: Assemble Clean ModelScope Studio Package
+        run: |
+          STAGE=/tmp/ms_stage
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/backend/.models_cache" "$STAGE/frontend" "$STAGE/samples"
+
+          cp app.py requirements.txt "$STAGE/"
+          cp backend/main.py backend/pipeline.py backend/requirements.txt "$STAGE/backend/"
+          cp -R frontend/dist "$STAGE/frontend/dist"
+          cp -R samples/* "$STAGE/samples/"
+
+          # Pre-bundle YOLOE-11s-seg-pf (26.7 MB) from GitHub Releases so ModelScope China servers never time out
+          curl -fSL -o "$STAGE/backend/.models_cache/yoloe-11s-seg-pf.pt" \
+            "https://github.com/ultralytics/assets/releases/download/v8.3.0/yoloe-11s-seg-pf.pt"
+
+          # Write ModelScope-specific Gradio SDK frontmatter (keeps GitHub bilingual README untouched)
+          cat << 'EOF' > "$STAGE/README.md"
+          ---
+          title: AquaStrobe AI
+          emoji: 🌊
+          colorFrom: blue
+          colorTo: indigo
+          sdk: gradio
+          app_file: app.py
+          pinned: false
+          ---
+
+          # AquaStrobe AI v13 — 智能水下摄影虚拟布光与语义分层调色台
+
+          支持 JPG/PNG/WebP 与相机 RAW（`.ORF` / `.ARW` / `.CR3` / `.DNG` / `.NEF` / `.RW2`），五层水下语义 + 3D 深度引擎 + 60fps WebGL2「清澈玻璃海 / Martin Zapanta 宏大深蓝」自适应调色与 5 种风格丁达尔体积光。
+          EOF
+
+          du -sh "$STAGE"
+
+      - name: Push to ModelScope Studio
+        env:
+          MS_TOKEN: ${{ secrets.MODELSCOPE_TOKEN }}
+          MS_URL: ${{ secrets.MODELSCOPE_GIT_URL }}
+        run: |
+          if [ -z "$MS_TOKEN" ] || [ -z "$MS_URL" ]; then
+            echo "ERROR: Please configure MODELSCOPE_TOKEN and MODELSCOPE_GIT_URL in GitHub Repository Secrets."
+            exit 1
+          fi
+
+          # Strip any existing credentials and inject oauth2:<token>@
+          CLEAN_URL=$(echo "$MS_URL" | sed -E 's#https://([^@]+@)?#https://#')
+          AUTH_URL=$(echo "$CLEAN_URL" | sed "s#https://#https://oauth2:${MS_TOKEN}@#")
+
+          # Auto-detect ModelScope Studio default branch (master vs main)
+          TARGET_BRANCH=$(git ls-remote --symref "$AUTH_URL" HEAD 2>/dev/null | awk '/^ref:/ {sub("refs/heads/", "", $2); print $2}' || true)
+          if [ -z "$TARGET_BRANCH" ]; then
+            TARGET_BRANCH="master"
+          fi
+          echo "Detected ModelScope target branch: $TARGET_BRANCH"
+
+          cd /tmp/ms_stage
+          git init -b "$TARGET_BRANCH"
+          git config user.name "AquaStrobe CI"
+          git config user.email "actions@users.noreply.github.com"
+          git add -A
+          git commit -m "deploy: sync AquaStrobe AI from GitHub (${GITHUB_SHA::7})"
+          git push "$AUTH_URL" "HEAD:$TARGET_BRANCH" --force
