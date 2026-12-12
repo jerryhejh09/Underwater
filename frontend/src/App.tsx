@@ -30,6 +30,7 @@ interface Diagnostics {
   water_type: string;
   water_rgb: number[];
   hero_subject?: 'diver' | 'marine' | 'reef' | 'water';
+  marine_subtype?: 'none' | 'jackfish_school' | 'sardine_baitball' | 'pelagic_giant' | 'reef_life';
   scene_luma?: number;
   luma_p02?: number;
   luma_p50?: number;
@@ -113,6 +114,7 @@ export function App() {
             lumaP02: data.diagnostics.luma_p02,
             lumaP98: data.diagnostics.luma_p98,
             greenCast: data.diagnostics.green_cast,
+            marineSubtype: data.diagnostics.marine_subtype,
           }
         );
         setScene(data);
@@ -376,16 +378,18 @@ export function App() {
         }
       );
       setScene(data);
-      // Smart Scale-Aware Auto-Preset Selection:
-      // 1) Small diver (<3.8%) + vast cliff/ocean background -> Martin Zapanta Grand-Scale moody blue
-      // 2) Open-water marine giants (>2% marine, <3% reef) -> Pelagic Giant
-      // 3) Close-up reef / turtle / tropical fish / normal portrait -> Crystal Natural
+      // Smart Scale & Species-Aware Auto-Preset Selection:
       const diverPct = (data.diagnostics.coverage.skin_pct ?? 0) + (data.diagnostics.coverage.suit_pct ?? data.diagnostics.coverage.wetsuit_pct ?? 0);
       const marinePct = data.diagnostics.coverage.marine_pct ?? 0;
       const reefPct = data.diagnostics.coverage.reef_pct ?? 0;
       const waterPct = data.diagnostics.coverage.water_pct ?? 0;
+      const subtype = data.diagnostics.marine_subtype;
       let autoPresetId = 'crystal_natural';
-      if (marinePct > 2.0 && reefPct < 3.0) {
+      if (subtype === 'jackfish_school') {
+        autoPresetId = 'jackfish_storm';
+      } else if (subtype === 'sardine_baitball') {
+        autoPresetId = 'sardine_baitball';
+      } else if (marinePct > 2.0 && reefPct < 3.0) {
         autoPresetId = 'pelagic_giant';
       } else if (diverPct > 0.3 && diverPct < 3.8 && (reefPct > 15.0 || waterPct > 85.0)) {
         autoPresetId = 'cinematic_freedive';

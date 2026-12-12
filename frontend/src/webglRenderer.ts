@@ -40,6 +40,7 @@ uniform float u_lumaP02;        // Scene 2nd-percentile black floor for crystal 
 uniform float u_lumaP98;        // Scene 98th-percentile white ceiling for crystal auto-levels
 uniform float u_greenCast;      // Measured green-vs-blue water cast (>0 murky green, <0 cobalt blue)
 uniform int u_heroMode;         // 0: diver is hero (brightest!), 1: marine is hero, 2: reef is hero, 3: balanced
+uniform int u_marineSubtype;    // 0: general/pelagic/reef, 1: jackfish_school, 2: sardine_baitball
 uniform float u_splitPos;
 uniform int u_compareMode;      // 0: Raw vs AI, 1: AI vs Reference, 2: Full AI only
 uniform int u_inspectMode;      // 0: none, 1: composite, 2: skin, 3: suit, 4: marine, 5: reef, 6: depth
@@ -555,6 +556,26 @@ vec3 gradePixel(vec2 uv) {
   vec3 litMarine = mix(pelagicNatural, warmTrueColor, warmSpecies) * marineHeroBoost;
   vec3 perPixelMarine = mix(water, litMarine, fishBodyWeight);
   vec3 marineDepthBlended = mix(water, perPixelMarine, clamp(marineNear * 0.72 + 0.28, 0.0, 1.0));
+
+  if (u_marineSubtype == 1) {
+    // JACKFISH STORM: Chrome-silver near flanks (Filmic highlight protection, zero green cast) -> smooth 3D depth fade to sapphire silhouette!
+    float jackLum = clamp(silverCore + specularGlint * 1.15 + safeDetail * (1.05 * u_marineSilver + 0.45 * u_rockClarity), 0.0, 1.30);
+    jackLum = jackLum / (1.0 + 0.18 * jackLum);
+    vec3 chromeTint = mix(vec3(0.68, 0.80, 0.90), vec3(0.98, 1.00, 1.02), smoothstep(0.20, 0.68, crispLum));
+    vec3 chromeFish = jackLum * chromeTint * marineHeroBoost;
+    float jackNear = smoothstep(0.16, 0.62, depthProx * mix(1.15, 0.85, clamp(u_depthFalloff - 0.8, 0.0, 1.0)));
+    float jackWeight = clamp(fishBodyWeight * 0.88 + 0.12, 0.0, 1.0) * jackNear;
+    marineDepthBlended = mix(water, chromeFish, jackWeight);
+  } else if (u_marineSubtype == 2) {
+    // SARDINE BAITBALL: Electric aqua-silver micro-shimmer on sunlit scales + deep indigo volume in backlit core (NEVER gray/brown!)
+    float scaleSparkle = smoothstep(0.008, 0.042, abs(highFreqDetail)) * smoothstep(0.18, 0.72, marineLum);
+    float darkCore = 1.0 - smoothstep(0.08, 0.34, marineLum);
+    vec3 deepWall = water * mix(vec3(1.0), vec3(0.76, 0.88, 1.04), darkCore * 0.72);
+    vec3 shimmerCol = vec3(0.76, 0.96, 1.04) * (0.28 + 0.42 * clamp(u_marineSilver, 0.0, 1.4));
+    vec3 sardineLit = deepWall + shimmerCol * scaleSparkle + vec3(0.65, 0.90, 1.00) * max(highFreqDetail, 0.0) * (1.25 * u_marineSilver);
+    marineDepthBlended = clamp(sardineLit, 0.0, 1.15);
+  }
+
   vec3 marineFinal = mix(water, marineDepthBlended, clamp(u_marineClarity, 0.0, 1.0));
 
   // =========================================================================
@@ -719,6 +740,7 @@ export class UnderwaterWebGLRenderer {
   private lumaP98 = 0.92;
   private greenCast = 0.0;
   private autoHero: 'diver' | 'marine' | 'reef' | 'water' = 'diver';
+  private marineSubtype = 0;
   private quadBuffer: WebGLBuffer | null = null;
   private uniformCache = new Map<string, WebGLUniformLocation | null>();
 
@@ -831,7 +853,7 @@ export class UnderwaterWebGLRenderer {
     waterRgb?: number[],
     sceneLuma?: number,
     autoHero?: string,
-    sceneStats?: { lumaP02?: number; lumaP98?: number; greenCast?: number }
+    sceneStats?: { lumaP02?: number; lumaP98?: number; greenCast?: number; marineSubtype?: string }
   ): Promise<{ width: number; height: number }> {
     const gl = this.gl;
     const [rawImg, maskImg, auxImg, refImg] = await Promise.all([
@@ -863,6 +885,12 @@ export class UnderwaterWebGLRenderer {
     this.lumaP02 = typeof sceneStats?.lumaP02 === 'number' ? sceneStats.lumaP02 : 0.04;
     this.lumaP98 = typeof sceneStats?.lumaP98 === 'number' ? sceneStats.lumaP98 : 0.92;
     this.greenCast = typeof sceneStats?.greenCast === 'number' ? sceneStats.greenCast : 0.0;
+    this.marineSubtype =
+      sceneStats?.marineSubtype === 'jackfish_school'
+        ? 1
+        : sceneStats?.marineSubtype === 'sardine_baitball'
+          ? 2
+          : 0;
 
     this.rawTex = this.createTextureFromImage(rawImg);
     this.maskTex = this.createTextureFromImage(maskImg);
@@ -926,6 +954,7 @@ export class UnderwaterWebGLRenderer {
     const resolvedHero: string = params.heroFocus === 'auto' ? this.autoHero : params.heroFocus;
     const heroMap: Record<string, number> = { diver: 0, marine: 1, reef: 2, water: 3 };
     set1i('u_heroMode', heroMap[resolvedHero] ?? 3);
+    set1i('u_marineSubtype', this.marineSubtype);
     set1f('u_splitPos', options.splitPos);
     set1i('u_compareMode', options.compareMode);
 

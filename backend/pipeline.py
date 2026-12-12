@@ -808,6 +808,152 @@ class UnderwaterMaskEngine:
 
         return school_mask, schools_confirmed
 
+    def _detect_sardine_baitball(
+        self,
+        img_f: np.ndarray,
+        depth_refined: np.ndarray,
+        ui_mask: np.ndarray,
+        bubble_density_map: np.ndarray,
+        occupied: np.ndarray,
+    ) -> np.ndarray:
+        """
+        Mode B: Sardine Baitball / Canopy Segmentation (沙丁鱼风暴宏观纹理团块检测):
+        Sardine walls consist of 10,000+ tiny 2-8px silver-cyan needles that instance detectors miss
+        and ADE20K mistakes for cliffs/rocks. Identified cleanly by:
+          1. High fine-scale needle micro-texture (sigma=1.4 HF density > 0.022)
+          2. High fine-to-medium frequency ratio (> 0.64, rejecting coarse rocks & round bubbles)
+          3. Cool pelagic cyan-silver chromaticity (B >= G - 0.035 and R < G - 0.08, rejecting warm/green corals)
+          4. Macro-scale contiguous mass (>= 6% image area)
+        """
+        h, w = img_f.shape[:2]
+        lum = 0.18 * img_f[:, :, 0] + 0.54 * img_f[:, :, 1] + 0.28 * img_f[:, :, 2]
+        hf_fine = np.abs(lum - cv2.GaussianBlur(lum, (0, 0), sigmaX=1.4))
+        hf_med = np.abs(lum - cv2.GaussianBlur(lum, (0, 0), sigmaX=4.0))
+        fine_dens = cv2.GaussianBlur(hf_fine, (0, 0), sigmaX=8.0)
+        med_dens = cv2.GaussianBlur(hf_med, (0, 0), sigmaX=8.0)
+        freq_ratio = fine_dens / np.maximum(med_dens, 1e-4)
+
+        cool_pelagic = (
+            (img_f[:, :, 2] >= img_f[:, :, 1] - 0.035)
+            & (img_f[:, :, 0] < img_f[:, :, 1] - 0.08)
+            & (lum > 0.06)
+        )
+        # Exclude smooth sunlit open water (sunlit sardine glitter can reach high local brightness)
+        sardine_seed = (
+            (fine_dens > 0.018)
+            & (freq_ratio > 0.63)
+            & cool_pelagic
+            & (bubble_density_map < 0.55)
+            & (~ui_mask)
+            & (occupied < 0.35)
+        ).astype(np.uint8)
+
+        close_k = max(21, int(round(min(h, w) * 0.036)) | 1)
+        sardine_bin = cv2.morphologyEx(
+            sardine_seed, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (close_k, close_k))
+        )
+        sardine_bin = cv2.morphologyEx(
+            sardine_bin, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+        )
+
+        n_c, cc, stats, _ = cv2.connectedComponentsWithStats(sardine_bin, connectivity=8)
+        mass_mask = np.zeros((h, w), dtype=np.float32)
+        min_area = int(0.06 * h * w)
+        for ci in range(1, n_c):
+            cx, cy, cbw, cbh, carea = stats[ci]
+            if carea < min_area:
+                continue
+            comp = cc == ci
+            # Verify strong fine-needle texture density inside the macro mass
+            if float(fine_dens[comp].mean()) < 0.022 or float(freq_ratio[comp].mean()) < 0.65:
+                continue
+            # Fill interior dark/sunlit pockets inside the confirmed sardine baitball wall
+            comp_u8 = comp.astype(np.uint8)
+            contours, _ = cv2.findContours(comp_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            cv2.drawContours(comp_u8, contours, -1, 1, thickness=-1)
+            mass_mask[comp_u8 > 0] = 1.0
+
+        if mass_mask.max() < 0.5:
+            return mass_mask
+
+        # Edge-aligned smooth boundary hugging the exact undulating baitball wall
+        sardine_ref = guided_filter_color(img_f, mass_mask, radius=max(6, min(h, w) // 85), eps=1.5e-3)
+        sardine_ref = cv2.GaussianBlur(np.clip((sardine_ref - 0.18) / 0.64, 0.0, 1.0), (0, 0), sigmaX=2.5)
+        return np.clip(sardine_ref, 0.0, 1.0) * (1.0 - occupied) * (~ui_mask).astype(np.float32)
+
+    def _segment_jackfish_school(
+        self,
+        img_f: np.ndarray,
+        depth_refined: np.ndarray,
+        water_dev: np.ndarray,
+        ade_terrain: np.ndarray,
+        seed_mask: np.ndarray,
+        ui_mask: np.ndarray,
+        occupied_diver: np.ndarray,
+    ) -> np.ndarray:
+        """
+        Mode A: Jackfish / Metallic Pelagic School Full-Frame Expansion (杰克鱼风暴全图生长 + 3D 景深衰减):
+        Expands from confirmed YOLOE/Pass-A fish seeds across tightly overlapping metallic silver fish
+        with ZERO rectangular crop seams, strictly excluding warm/green coral reefs and smoothly fading
+        distant background fish silhouettes into Background Water via 3D depth.
+        """
+        h, w = img_f.shape[:2]
+        if seed_mask.max() < 0.25:
+            return np.zeros((h, w), dtype=np.float32)
+
+        lum = 0.18 * img_f[:, :, 0] + 0.54 * img_f[:, :, 1] + 0.28 * img_f[:, :, 2]
+        sw, sh = max(64, w // 2), max(64, h // 2)
+        lum_s = cv2.resize(lum, (sw, sh), interpolation=cv2.INTER_AREA)
+        lm = cv2.GaussianBlur(lum_s, (0, 0), sigmaX=4.5)
+        lstd = np.sqrt(np.maximum(cv2.GaussianBlur(lum_s * lum_s, (0, 0), sigmaX=4.5) - lm * lm, 0.0))
+        lstd_full = cv2.resize(lstd, (w, h), interpolation=cv2.INTER_LINEAR)
+
+        # Warm/greenish foreground coral reefs have R > B or G > B + 0.015 (or strong ADE20K coral terrain);
+        # Silver Jackfish are cool/neutral metallic (B >= G - 0.025 and R <= B + 0.04)
+        not_warm_coral = (
+            (img_f[:, :, 2] >= img_f[:, :, 1] - 0.025)
+            & (img_f[:, :, 0] <= img_f[:, :, 2] + 0.04)
+            & (ade_terrain < 0.38)
+        )
+        # Reject smooth pure open water (low local texture AND low deviation from water)
+        textured_fish = (lstd_full > 0.022) | (water_dev > 0.055)
+        # 3D depth proximity: keep foreground & mid-ground fish, let far abyssal swirl stay in Background Water
+        near_mid_depth = depth_refined > 0.16
+
+        fish_cand = (
+            not_warm_coral
+            & textured_fish
+            & near_mid_depth
+            & (~ui_mask)
+            & (occupied_diver < 0.35)
+        ).astype(np.uint8)
+
+        # Bridge narrow inter-fish gaps so dense overlapping jackfish form a unified school mass
+        bridge_k = max(11, int(round(min(h, w) * 0.018)) | 1)
+        fish_bridged = cv2.morphologyEx(
+            fish_cand, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (bridge_k, bridge_k))
+        )
+        seed_bin = (seed_mask > 0.25) & not_warm_coral & (~ui_mask)
+        union_bin = np.maximum(fish_bridged, seed_bin.astype(np.uint8))
+
+        n_c, cc = cv2.connectedComponents(union_bin, connectivity=8)
+        seed_labels = set(np.unique(cc[seed_bin])) - {0}
+        if not seed_labels:
+            return np.zeros((h, w), dtype=np.float32)
+
+        grown = (np.isin(cc, list(seed_labels)) & (fish_cand > 0)).astype(np.float32)
+        grown = np.maximum(grown, (seed_mask * not_warm_coral.astype(np.float32)))
+
+        # Smooth 3D depth falloff so far-away silhouette fish melt organically into deep blue water
+        depth_smooth = cv2.GaussianBlur(depth_refined, (0, 0), sigmaX=max(4.0, min(h, w) / 85.0))
+        t_d = np.clip((depth_smooth - 0.14) / 0.28, 0.0, 1.0)
+        depth_weight = t_d * t_d * (3.0 - 2.0 * t_d)
+
+        grown = grown * depth_weight
+        ref = guided_filter_color(img_f, grown, radius=4, eps=1.2e-3)
+        ref = np.clip((ref - 0.12) / 0.68, 0.0, 1.0)
+        return ref * (1.0 - occupied_diver) * (~ui_mask).astype(np.float32)
+
     def _decompose_diver_skin_vs_any_suit(
         self,
         raw_crop: np.ndarray,
@@ -1158,6 +1304,7 @@ class UnderwaterMaskEngine:
         total_suit = np.zeros((h, w), dtype=np.float32)
         total_diver = np.zeros((h, w), dtype=np.float32)
         total_marine = np.zeros((h, w), dtype=np.float32)
+        school_seed_from_pass_a = np.zeros((h, w), dtype=np.float32)
 
         diver_count = 0
         marine_species_found: List[str] = []
@@ -1211,6 +1358,9 @@ class UnderwaterMaskEngine:
                 if yoloe_m_mean > 0.62 and yoloe_p_mean < 0.10 and ade_p_mean < 0.05:
                     # Candidate is heavily inside a YOLOE fish mask -> require strong human anatomy so jackfish never get orange skin!
                     is_human_diver = (anatomy_sum >= 0.22) and (limbs_shoes_m >= 0.14)
+                elif yoloe_p_mean < 0.05 and ade_p_mean < 0.06 and (marine_prob >= 0.12 or yoloe_has_school):
+                    # Dense fish-school / dark rock shadow with zero YOLOE & ADE person signal -> prevent phantom diver!
+                    is_human_diver = (anatomy_sum >= 0.24) and (limbs_shoes_m >= 0.14)
                 elif area < int(0.004 * h * w) and marine_prob >= 0.20 and yoloe_p_mean < 0.15:
                     # Tiny fin-tip fragment on a fish/marine close-up should not spawn a fake diver
                     is_human_diver = (anatomy_sum >= 0.24) and (limbs_shoes_m >= 0.14)
@@ -1261,6 +1411,15 @@ class UnderwaterMaskEngine:
                 s_crop, w_crop = self._decompose_diver_skin_vs_any_suit(
                     raw_crop, probs_18, refined_diver_crop, fin_ext_crop, upright_angle=int(anat.get("angle", 0))
                 )
+                # Reject phantom dark-blob divers with zero skin, tiny area, and zero YOLOE/ADE person confirmation
+                if (
+                    float(s_crop.sum()) < 15.0
+                    and float(w_crop.sum()) < 0.008 * h * w
+                    and yoloe_p_mean < 0.05
+                    and ade_p_mean < 0.06
+                ):
+                    diver_count = max(0, diver_count - 1)
+                    continue
 
                 total_skin[cy1:cy2, cx1:cx2] = np.maximum(total_skin[cy1:cy2, cx1:cx2], s_crop)
                 total_suit[cy1:cy2, cx1:cx2] = np.maximum(total_suit[cy1:cy2, cx1:cx2], w_crop)
@@ -1289,6 +1448,23 @@ class UnderwaterMaskEngine:
                 core_in_crop = comp_mask[cy1:cy2, cx1:cx2]
                 m_labels = set(np.unique(m_cc[core_in_crop])) - {0}
                 marine_connected = np.isin(m_cc, list(m_labels)).astype(np.float32)
+
+                # Guard against rectangular crop-box artifacts inside massive fish schools:
+                # if marine_connected fills > 58% of an interior crop, feed it as a school seed rather than a hard box!
+                ch_m, cw_m = marine_connected.shape[:2]
+                touches_interior = int(cx1 > 0 and marine_connected[:, 0].mean() > 0.25) + int(
+                    cx2 < w and marine_connected[:, -1].mean() > 0.25
+                ) + int(cy1 > 0 and marine_connected[0, :].mean() > 0.25) + int(
+                    cy2 < h and marine_connected[-1, :].mean() > 0.25
+                )
+                if touches_interior >= 2 and float(marine_connected.mean()) > 0.50:
+                    school_seed_from_pass_a[cy1:cy2, cx1:cx2] = np.maximum(
+                        school_seed_from_pass_a[cy1:cy2, cx1:cx2],
+                        seg_silhouette * (marine_prob >= 0.40),
+                    )
+                    if "鱼群" not in marine_species_found:
+                        marine_species_found.append("鱼群")
+                    continue
 
                 marine_soft = np.maximum(seg_silhouette * marine_connected, marine_crop_raw * marine_connected)
                 crop_f = raw_crop.astype(np.float32) / 255.0
@@ -1435,6 +1611,35 @@ class UnderwaterMaskEngine:
                 total_marine = np.maximum(total_marine, school_mask)
                 marine_species_found.append("鱼群")
 
+        # 2.6 Dual-Mode Fish School Engine (Mode B: Sardine Baitball Macro-Texture + Mode A: Jackfish Full-Frame Expansion)
+        marine_subtype = "none"
+        sardine_mask = self._detect_sardine_baitball(
+            img_f, depth_refined, ui_mask, bubble_density_map, total_diver
+        )
+        if float(sardine_mask.mean()) >= 0.06:
+            total_marine = np.maximum(total_marine, sardine_mask)
+            # Strip confirmed sardine baitball (plus soft dark-underside halo) from ADE20K terrain
+            # so a sardine wall is NEVER mislabeled as green coral reef!
+            sard_halo = cv2.dilate(
+                (sardine_mask > 0.25).astype(np.uint8),
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (29, 29)),
+            ).astype(np.float32)
+            sard_halo = cv2.GaussianBlur(sard_halo, (0, 0), sigmaX=8.0)
+            ade_terrain = ade_terrain * np.clip(1.0 - np.maximum(sardine_mask, sard_halo) * 1.25, 0.0, 1.0)
+            marine_subtype = "sardine_baitball"
+            if "沙丁鱼风暴" not in marine_species_found:
+                marine_species_found.insert(0, "沙丁鱼风暴")
+        elif yoloe_marine_count >= 3 or float(school_seed_from_pass_a.max()) > 0.25:
+            jack_seeds = np.maximum(yoloe_marine_raw, school_seed_from_pass_a)
+            jack_mask = self._segment_jackfish_school(
+                img_f, depth_refined, water_dev, ade_terrain, jack_seeds, ui_mask, total_diver
+            )
+            if float(jack_mask.mean()) >= 0.08:
+                total_marine = np.maximum(total_marine, jack_mask)
+                marine_subtype = "jackfish_school"
+                if "杰克鱼风暴" not in marine_species_found:
+                    marine_species_found.insert(0, "杰克鱼风暴")
+
         # Ensure strict hierarchy: Divers > Marine Life > Coral Reef > Open Water (and zero masks on UI letterbox!)
         valid_f = (~ui_mask).astype(np.float32)
         total_diver = total_diver * valid_f
@@ -1555,6 +1760,12 @@ class UnderwaterMaskEngine:
         else:
             hero_subject = "water"
 
+        if marine_subtype == "none" and marine_area_ratio > 0.01:
+            if any(k in "".join(marine_species_found) for k in ("鲸", "鲨", "蝠鲼", "鳐")):
+                marine_subtype = "pelagic_giant"
+            else:
+                marine_subtype = "reef_life"
+
         valid_luma = (0.18 * img_f[:, :, 0] + 0.54 * img_f[:, :, 1] + 0.28 * img_f[:, :, 2])[~ui_mask]
         luma_p02, luma_p50, luma_p98 = [float(v) for v in np.percentile(valid_luma, [2, 50, 98])] if valid_luma.size > 0 else [0.02, 0.45, 0.95]
         green_cast = float(np.clip((w_rgb[1] - w_rgb[2]) / max(float(w_rgb[1] + w_rgb[2]), 0.08), -0.5, 0.8))
@@ -1563,8 +1774,9 @@ class UnderwaterMaskEngine:
             "mask_pack": mask_pack,
             "aux_pack": aux_pack,
             "diagnostics": {
-                "pipeline_version": 14,
+                "pipeline_version": 15,
                 "hero_subject": hero_subject,
+                "marine_subtype": marine_subtype,
                 "scene_luma": round(float(valid_luma.mean()) if valid_luma.size > 0 else 0.45, 3),
                 "luma_p02": round(luma_p02, 4),
                 "luma_p50": round(luma_p50, 4),

@@ -40,7 +40,7 @@ OUTPUTS_DIR = _resolve_dir(
 )
 OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
 
-PIPELINE_CACHE_VERSION = 14
+PIPELINE_CACHE_VERSION = 15
 
 app = FastAPI(title="AquaStrobe AI Backend", version="0.2.0")
 
