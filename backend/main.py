@@ -3,7 +3,7 @@ import json
 import os
 import shutil
 from pathlib import Path
-from fastapi import FastAPI, File, UploadFile, HTTPException
+from fastapi import FastAPI, File, UploadFile, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from PIL import Image, UnidentifiedImageError
@@ -40,7 +40,7 @@ OUTPUTS_DIR = _resolve_dir(
 )
 OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
 
-PIPELINE_CACHE_VERSION = 15
+PIPELINE_CACHE_VERSION = 16
 
 app = FastAPI(title="AquaStrobe AI Backend", version="0.2.0")
 
@@ -78,11 +78,12 @@ def process_and_cache(image_path: Path, job_id: str) -> dict:
     Image.fromarray(result["mask_pack"], mode="RGBA").save(mask_path, format="PNG")
     Image.fromarray(result["aux_pack"], mode="RGBA").save(aux_path, format="PNG")
 
+    v_q = f"?v={PIPELINE_CACHE_VERSION}"
     payload = {
         "jobId": job_id,
-        "rawUrl": f"/static/outputs/{job_id}/source.png",
-        "maskUrl": f"/static/outputs/{job_id}/mask_pack.png",
-        "auxUrl": f"/static/outputs/{job_id}/aux_pack.png",
+        "rawUrl": f"/static/outputs/{job_id}/source.png{v_q}",
+        "maskUrl": f"/static/outputs/{job_id}/mask_pack.png{v_q}",
+        "auxUrl": f"/static/outputs/{job_id}/aux_pack.png{v_q}",
         "referenceUrl": None,
         "diagnostics": result["diagnostics"],
     }
@@ -103,7 +104,8 @@ def studio_fc_invoke() -> dict:
 
 
 @app.get("/api/sample")
-def get_builtin_sample() -> dict:
+def get_builtin_sample(response: Response) -> dict:
+    response.headers["Cache-Control"] = "no-store, max-age=0"
     sample_raw = SAMPLES_DIR / "sample_raw.png"
     sample_ref = SAMPLES_DIR / "sample_reference.png"
     if not sample_raw.exists():

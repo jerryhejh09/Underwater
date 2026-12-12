@@ -1774,7 +1774,7 @@ class UnderwaterMaskEngine:
             "mask_pack": mask_pack,
             "aux_pack": aux_pack,
             "diagnostics": {
-                "pipeline_version": 15,
+                "pipeline_version": 16,
                 "hero_subject": hero_subject,
                 "marine_subtype": marine_subtype,
                 "scene_luma": round(float(valid_luma.mean()) if valid_luma.size > 0 else 0.45, 3),
