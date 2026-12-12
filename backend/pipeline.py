@@ -1099,7 +1099,7 @@ class UnderwaterMaskEngine:
                 + face_cls * (1.0 - 0.85 * hair_hood_mask)
             )
             seg_suit_prior = (
-                hair_hood_mask
+                (np.zeros_like(hair_hood_mask) if torso_is_bare else hair_hood_mask)
                 + pants_dress * 0.72
                 + (np.zeros_like(torso_cls) if torso_is_bare else torso_cls)
                 + hard_gear
@@ -1138,26 +1138,22 @@ class UnderwaterMaskEngine:
                     dark_bikini_raw, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
                 ).astype(np.float32)
                 skin_raw = skin_raw * (1.0 - 0.92 * dark_bikini)
+                # For clothed divers, only keep strong hair/sunglasses out of bare face skin
+                head_lock = (probs_up[2] + probs_up[3]) * 0.85
+                skin_raw = skin_raw * (1.0 - head_lock)
             else:
-                # For shirtless divers: protect bare torso/armpit/rib shadows above the waistband
-                # while EXCLUDING the semantic head zone so hair & dive mask are never forced to skin!
+                # For shirtless divers: keep the ENTIRE bare upper body (head, face, chin, neck, chest, shoulders, armpits)
+                # continuous in skinMask so there is ZERO half-brown/half-black hair split, ZERO black-chin artifact,
+                # and ZERO white neck seam! Dark hair & black dive masks naturally stay pure neutral-black in the shader.
                 bare_upper_zone = (
-                    fg & (head_zone < 0.5) & (rel_y >= 0.20) & (rel_y <= 0.48) & (pants_dress < 0.40) & (hard_gear < 0.35)
+                    fg & (rel_y <= 0.48) & (pants_dress < 0.38) & (hard_gear < 0.35)
                 )
-                skin_raw = np.where(bare_upper_zone, np.maximum(skin_raw, 0.88), skin_raw)
+                skin_raw = np.where(bare_upper_zone, np.maximum(skin_raw, 0.90), skin_raw)
                 dark_trunks_raw = (
                     fg & (hard_gear < 0.30) & (rel_y > 0.46) & (pants_dress > 0.25) & (feat[:, :, 1] < skin_g_ref * 0.56)
                 ).astype(np.uint8)
                 skin_raw = skin_raw * (1.0 - 0.90 * dark_trunks_raw.astype(np.float32))
-
-            # Lock dark dive mask & hair inside the semantic head zone while keeping bare neck/chin/forehead warm!
-            if suit_proto is not None and skin_proto is not None:
-                dark_head_gear = head_zone * np.clip((skin_g_ref * 0.74 - feat[:, :, 1]) / 0.14, 0.0, 1.0)
-                head_lock = np.maximum((probs_up[2] + probs_up[3]) * 0.92, dark_head_gear)
-                skin_raw = skin_raw * (1.0 - head_lock)
-            else:
-                head_lock = (probs_up[2] + probs_up[3]) * 0.92
-                skin_raw = skin_raw * (1.0 - head_lock)
+                head_lock = np.zeros_like(skin_raw)
 
             # Bare feet recovery when diver is NOT wearing long fins (e.g. barefoot freediver at rel_y > 0.86)
             if (not has_long_fins) and skin_proto is not None and suit_proto is not None:
@@ -1774,7 +1770,7 @@ class UnderwaterMaskEngine:
             "mask_pack": mask_pack,
             "aux_pack": aux_pack,
             "diagnostics": {
-                "pipeline_version": 16,
+                "pipeline_version": 17,
                 "hero_subject": hero_subject,
                 "marine_subtype": marine_subtype,
                 "scene_luma": round(float(valid_luma.mean()) if valid_luma.size > 0 else 0.45, 3),

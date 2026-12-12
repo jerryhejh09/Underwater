@@ -40,8 +40,8 @@ jobs:
           curl -fSL -o "$STAGE/backend/.models_cache/yoloe-11s-seg-pf.pt" \
             "https://github.com/ultralytics/assets/releases/download/v8.3.0/yoloe-11s-seg-pf.pt"
 
-          # Write ModelScope-specific Gradio SDK frontmatter (keeps GitHub bilingual README untouched)
-          cat << 'EOF' > "$STAGE/README.md"
+          # Write ModelScope-specific Gradio SDK frontmatter (embed live commit SHA so ModelScope always detects a README change & triggers rebuild!)
+          cat << EOF > "$STAGE/README.md"
           ---
           title: AquaStrobe AI
           emoji: 🌊
@@ -52,9 +52,11 @@ jobs:
           pinned: false
           ---
 
-          # AquaStrobe AI v13 — 智能水下摄影虚拟布光与语义分层调色台
+          # AquaStrobe AI v18 — 智能水下摄影虚拟布光与语义分层调色台
 
-          支持 JPG/PNG/WebP 与相机 RAW（`.ORF` / `.ARW` / `.CR3` / `.DNG` / `.NEF` / `.RW2`），五层水下语义 + 3D 深度引擎 + 60fps WebGL2「清澈玻璃海 / Martin Zapanta 宏大深蓝」自适应调色与 5 种风格丁达尔体积光。
+          支持 JPG/PNG/WebP 与相机 RAW（\`.ORF\` / \`.ARW\` / \`.CR3\` / \`.DNG\` / \`.NEF\` / \`.RW2\`），五层水下语义 + 3D 深度前景/背景分离 + 杰克鱼/沙丁鱼双模鱼群引擎 + 60fps WebGL2 自适应调色与 5 种风格丁达尔体积光。
+
+          > Synced from GitHub commit \`${GITHUB_SHA::7}\`
           EOF
 
           du -sh "$STAGE"

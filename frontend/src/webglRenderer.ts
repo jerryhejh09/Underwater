@@ -445,32 +445,44 @@ vec3 gradePixel(vec2 uv) {
   float reefHeroBoost   = (u_heroMode == 2) ? 1.14 : (u_heroMode == 0 ? 0.94 : 1.04);
 
   // =========================================================================
-  // 2. BARE SKIN LAYER (真实水下肤色 + 环境水色阴影融合 Ambient Water Wrap，彻底消除抠图贴纸感!)
+  // 2. BARE SKIN LAYER (自然水下肤色融合：去除水体灰雾锚定黑场，发/面镜纯黑 + 暗部冷海融合 + 中调自然古铜)
   // =========================================================================
-  float cleanSkinLum = max(0.0, autoLum - 0.07 * wLum * dehazeAmt) / max(0.38, 1.0 - 0.07 * wLum * dehazeAmt);
-  float liftedSkin = pow(clamp(cleanSkinLum, 0.0, 1.0), mix(0.92, 1.14, darkProtect) + 0.28 * u_skinContrast);
-  float sculptedLum = clamp(liftedSkin * 0.84 + 0.16 * smoothstep(0.18, 0.94, cleanSkinLum), 0.0, 1.02);
-  sculptedLum = clamp(sculptedLum + safeDetail * (0.46 + 0.28 * u_skinContrast), 0.0, 1.04);
-  // Smooth filmic highlight rolloff so shoulders/forearms look naturally underwater-lit, never chalky white!
-  sculptedLum = sculptedLum / (1.0 + 0.24 * sculptedLum);
+  float moodySkin = clamp(-effectiveEv * 1.10, 0.0, 1.0);
+  float skinVeil = mix(0.10, 0.24, moodySkin * 0.65 + 0.35) * wLum * dehazeAmt;
+  float cleanSkinLum = max(0.0, autoLum - skinVeil) / max(0.36, 1.0 - skinVeil);
+  float skinGamma = mix(1.02, 1.48, moodySkin) + 0.32 * u_skinContrast;
+  float liftedSkin = pow(clamp(cleanSkinLum, 0.0, 1.0), skinGamma);
+  float sculptedLum = clamp(liftedSkin * 0.90 + 0.10 * smoothstep(0.18, 0.94, cleanSkinLum), 0.0, 1.04);
+  sculptedLum = clamp(sculptedLum + safeDetail * (0.36 + 0.22 * u_skinContrast), 0.0, 1.06);
+  // Gentle filmic highlight rolloff (preserves luminous sunlit shoulders without chalky clipping)
+  sculptedLum = sculptedLum / (1.0 + 0.18 * sculptedLum);
 
-  float residualWarmth = clamp((raw.r / max(lumCenter, 0.08)) - 0.22, -0.05, 0.20);
-  vec3 fairTone = vec3(1.10, 0.95, 0.89);
-  vec3 shadowBronze = vec3(1.20, 0.89, 0.77);
-  vec3 highlightBronze = vec3(1.11, 0.96, 0.90);
-  vec3 bronzeTone = mix(shadowBronze, highlightBronze, smoothstep(0.20, 0.70, sculptedLum));
-  vec3 skinTint = mix(fairTone, bronzeTone, clamp(u_skinWarmth * 0.82, 0.0, 1.20));
-  skinTint.r += residualWarmth * 0.14;
+  // Physically harmonious underwater skin chroma:
+  // - Deep shadows / black hair / black dive mask (lum < 0.14): crisp neutral-black (ZERO muddy brown or gray!)
+  // - Midtones: natural restrained underwater bronze (R/G ~ 1.09-1.14, harmonizes seamlessly with deep blue water)
+  // - Highlights: clean luminous sunlit skin (R/G ~ 1.06-1.08)
+  float residualWarmth = clamp((raw.r / max(lumCenter, 0.08)) - 0.22, -0.04, 0.14);
+  vec3 coolShadowTone  = vec3(0.95, 0.99, 1.05);
+  vec3 fairMidTone     = vec3(1.10, 0.98, 0.93);
+  vec3 bronzeMidTone   = vec3(1.18, 0.96, 0.89);
+  vec3 sunlitHighlight = vec3(1.08, 0.99, 0.96);
 
-  // Match skin exposure naturally to ambient shutter (Martin Zapanta: restrained bronze in moody deep water!)
-  float skinExposure = mix(0.92, 0.74, clamp(-effectiveEv * 0.85, 0.0, 1.0)) * diverHeroBoost;
+  float warmAmt = clamp(u_skinWarmth * 0.88, 0.0, 1.15);
+  vec3 midTone = mix(fairMidTone, bronzeMidTone, warmAmt);
+  float shadowWarmMask = smoothstep(0.05, 0.22, sculptedLum);
+  vec3 skinTint = mix(coolShadowTone, midTone, shadowWarmMask);
+  skinTint = mix(skinTint, sunlitHighlight, smoothstep(0.42, 0.86, sculptedLum) * 0.62);
+  skinTint = mix(skinTint, mix(vec3(1.0), skinTint, 0.80), moodySkin * 0.55);
+  skinTint.r += residualWarmth * 0.10 * shadowWarmMask;
+
+  // Match skin exposure naturally to ambient shutter (deep-water scenes keep rich bronze depth, never washed-out gray)
+  float skinExposure = mix(0.94, 0.72, clamp(-effectiveEv * 0.85, 0.0, 1.0)) * diverHeroBoost;
   vec3 strobeSkin = sculptedLum * skinTint * skinExposure * (0.58 + 0.42 * u_skinStrobe);
-  // Ambient Water Wrap: blend 12%..26% real ambient water light into skin shadows & silhouette edges
-  // so the diver physically lives INSIDE the water column instead of looking pasted on!
-  float skinShadowFactor = 1.0 - smoothstep(0.14, 0.52, sculptedLum);
-  float skinEdgeFactor = 1.0 - smoothstep(0.42, 0.90, skinMask);
-  float ambientWrap = clamp(0.04 + 0.10 * skinShadowFactor + 0.14 * skinEdgeFactor, 0.0, 0.30);
-  strobeSkin = mix(strobeSkin, water * 1.15, ambientWrap);
+  // Subtle ambient water spill along feathered silhouette edges & deep shadow crevices
+  float skinShadowFactor = 1.0 - smoothstep(0.08, 0.32, sculptedLum);
+  float skinEdgeFactor = 1.0 - smoothstep(0.45, 0.92, skinMask);
+  float ambientWrap = clamp(0.05 * skinShadowFactor + 0.12 * skinEdgeFactor, 0.0, 0.20);
+  strobeSkin = mix(strobeSkin, water * mix(0.78, 1.00, skinEdgeFactor), ambientWrap);
   vec3 skinFinal = mix(water, strobeSkin, clamp(u_skinStrobe, 0.0, 1.0));
 
   // =========================================================================
