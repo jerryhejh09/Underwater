@@ -484,7 +484,11 @@ vec3 gradePixel(vec2 uv) {
   float darkSuitToe = pow(clamp(suitLum, 0.0, 1.0), mix(1.08, 1.55, moodySuitFactor) + 0.18 * u_suitRestore);
   float shadowLiftSuit = darkSuitToe * mix(0.74, 0.42, moodySuitFactor) + smoothstep(0.02, 0.25, suitLum) * mix(0.055, 0.012, moodySuitFactor);
   float brightSuitCurve = pow(clamp(suitLum, 0.0, 1.0), 0.94);
-  float isBrightSuit = smoothstep(wLum * 0.72, wLum * 1.25, lumCenter);
+  // Prevent bright cyan open-water pixels in feathered suit edges from ever triggering bright-white suit halos!
+  float suitCyanEx = 0.5 * (raw.g + raw.b) - raw.r;
+  float nonCyanSuit = 1.0 - smoothstep(0.18, 0.34, suitCyanEx);
+  float suitCore = smoothstep(0.45, 0.85, suitMask);
+  float isBrightSuit = smoothstep(wLum * 0.80, wLum * 1.30, lumCenter) * nonCyanSuit * suitCore;
   float balancedSuitLum = mix(shadowLiftSuit, brightSuitCurve * 0.98, isBrightSuit);
   balancedSuitLum = clamp(balancedSuitLum + safeDetail * 0.62, 0.02, 1.12);
 

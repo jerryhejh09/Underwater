@@ -976,6 +976,16 @@ class UnderwaterMaskEngine:
             else:
                 body_fg = fg & (hard_gear < 0.30)
                 skin_g_ref = float(np.percentile(feat[:, :, 1][body_fg], 68)) if np.any(body_fg) else 0.75
+            # Anchor head zone semantically from SegFormer face(11) + hair(2) + sunglasses(3)
+            # (never hardcode rel_y < 0.23, which misses the head whenever a diver raises an arm overhead!)
+            sem_head = ((probs_up[2] + probs_up[3] + probs_up[11]) > 0.22).astype(np.uint8)
+            if np.any(sem_head):
+                head_zone = cv2.dilate(
+                    sem_head, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+                ).astype(np.float32)
+            else:
+                head_zone = (rel_y < 0.23).astype(np.float32)
+
             if not torso_is_bare:
                 dark_bikini_raw = (fg & (hard_gear < 0.30) & (feat[:, :, 1] < skin_g_ref * 0.54)).astype(np.uint8)
                 dark_bikini = cv2.morphologyEx(
@@ -983,10 +993,10 @@ class UnderwaterMaskEngine:
                 ).astype(np.float32)
                 skin_raw = skin_raw * (1.0 - 0.92 * dark_bikini)
             else:
-                # For shirtless divers: protect bare torso/armpit/rib shadows above the waistband (0.23 <= rel_y <= 0.46)
-                # from ever turning into black suit stains!
+                # For shirtless divers: protect bare torso/armpit/rib shadows above the waistband
+                # while EXCLUDING the semantic head zone so hair & dive mask are never forced to skin!
                 bare_upper_zone = (
-                    fg & (rel_y >= 0.23) & (rel_y <= 0.46) & (pants_dress < 0.40) & (hard_gear < 0.35)
+                    fg & (head_zone < 0.5) & (rel_y >= 0.20) & (rel_y <= 0.48) & (pants_dress < 0.40) & (hard_gear < 0.35)
                 )
                 skin_raw = np.where(bare_upper_zone, np.maximum(skin_raw, 0.88), skin_raw)
                 dark_trunks_raw = (
@@ -994,13 +1004,14 @@ class UnderwaterMaskEngine:
                 ).astype(np.uint8)
                 skin_raw = skin_raw * (1.0 - 0.90 * dark_trunks_raw.astype(np.float32))
 
-            # Lock dark dive mask & hair on the head (rel_y < 0.23) while keeping bare neck/chin/forehead warm!
-            head_zone = (rel_y < 0.23).astype(np.float32)
+            # Lock dark dive mask & hair inside the semantic head zone while keeping bare neck/chin/forehead warm!
             if suit_proto is not None and skin_proto is not None:
-                dark_head_gear = head_zone * np.clip((skin_proto[1] * 0.74 - feat[:, :, 1]) / 0.14, 0.0, 1.0)
-                skin_raw = skin_raw * (1.0 - np.maximum(( probs_up[2] + probs_up[3] ) * 0.88, dark_head_gear))
+                dark_head_gear = head_zone * np.clip((skin_g_ref * 0.74 - feat[:, :, 1]) / 0.14, 0.0, 1.0)
+                head_lock = np.maximum((probs_up[2] + probs_up[3]) * 0.92, dark_head_gear)
+                skin_raw = skin_raw * (1.0 - head_lock)
             else:
-                skin_raw = skin_raw * (1.0 - (probs_up[2] + probs_up[3]) * 0.88)
+                head_lock = (probs_up[2] + probs_up[3]) * 0.92
+                skin_raw = skin_raw * (1.0 - head_lock)
 
             # Bare feet recovery when diver is NOT wearing long fins (e.g. barefoot freediver at rel_y > 0.86)
             if (not has_long_fins) and skin_proto is not None and suit_proto is not None:
@@ -1010,24 +1021,20 @@ class UnderwaterMaskEngine:
 
             skin_raw = skin_raw * (1.0 - np.clip(hard_gear * 1.5, 0.0, 1.0))
 
-        # 4. Edge-Preserving Guided Filter + Morphological Pinhole Closure + CRISP SEAM SHARPENING
+        # 4. Edge-Preserving Guided Filter + Morphological Pinhole Closure (NO outer-fringe suit halo!)
         skin_guided = guided_filter_color(r_up, skin_raw.astype(np.float32), radius=2, eps=4e-4)
-        # Fill tiny shadow pinholes (e.g. armpit creases) inside continuous bare skin regions
+        # Fill tiny shadow pinholes (e.g. armpit creases) inside continuous bare skin regions,
+        # but NEVER re-fill dark hair or dive mask inside the head zone!
         skin_bin_closed = cv2.morphologyEx(
             (skin_guided > 0.48).astype(np.uint8),
             cv2.MORPH_CLOSE,
             cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)),
         ).astype(np.float32)
-        skin_guided = np.maximum(skin_guided, skin_bin_closed * 0.62 * (1.0 - hard_gear))
-        # Guard outer 2px silhouette fringe adjacent to suit so water boundary never gets an orange rim
-        suit_outer_guard = (skin_guided < 0.48).astype(np.uint8)
-        fg_eroded = cv2.erode(fg.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
-        fringe = (fg.astype(np.uint8) - fg_eroded) > 0
-        dil_suit = cv2.dilate(suit_outer_guard, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))) > 0
-        skin_guided[fringe & dil_suit] *= 0.15
+        head_protect = head_lock if "head_lock" in locals() else np.zeros_like(skin_guided)
+        skin_guided = np.maximum(skin_guided, skin_bin_closed * 0.62 * (1.0 - hard_gear) * (1.0 - head_protect))
 
-        # Crisp partition: <0.44 -> 0.0 (100% Suit), >0.56 -> 1.0 (100% Skin), only 1px anti-aliased seam!
-        skin_sharp_up = np.clip((skin_guided - 0.50) / 0.12 + 0.50, 0.0, 1.0)
+        # Smooth anti-aliased partition between Skin and Suit (avoids harsh 1px jagged stair-stepping)
+        skin_sharp_up = np.clip((skin_guided - 0.50) / 0.24 + 0.50, 0.0, 1.0)
 
         skin_sharp = unrotate_img_90s(skin_sharp_up, upright_angle)
         if skin_sharp.shape != (ch, cw):
@@ -1232,7 +1239,14 @@ class UnderwaterMaskEngine:
                     & fish_block
                     & (~ui_mask[cy1:cy2, cx1:cx2])
                 )
-                union_fg_bin = ((seg_crop_fg > 0.32) | high_contrast_gear).astype(np.uint8)
+                # Bridge ONLY thin raised arm/wrist gaps (classes 14, 15) without filling armpit or inner-thigh water gaps!
+                arm_prob = probs_18[14] + probs_18[15]
+                limb_bridge = cv2.morphologyEx(
+                    (arm_prob > 0.16).astype(np.uint8),
+                    cv2.MORPH_CLOSE,
+                    cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)),
+                )
+                union_fg_bin = ((seg_crop_fg > 0.32) | (limb_bridge > 0) | high_contrast_gear).astype(np.uint8)
                 n_u, u_cc = cv2.connectedComponents(union_fg_bin)
                 core_labels = set(np.unique(u_cc[seg_crop_fg > 0.50])) - {0}
                 connected_fg = np.isin(u_cc, list(core_labels)).astype(np.float32)
@@ -1527,7 +1541,7 @@ class UnderwaterMaskEngine:
             "mask_pack": mask_pack,
             "aux_pack": aux_pack,
             "diagnostics": {
-                "pipeline_version": 12,
+                "pipeline_version": 13,
                 "hero_subject": hero_subject,
                 "scene_luma": round(float(valid_luma.mean()) if valid_luma.size > 0 else 0.45, 3),
                 "luma_p02": round(luma_p02, 4),
