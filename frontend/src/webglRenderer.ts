@@ -327,16 +327,54 @@ vec3 computeTyndallLight(vec2 uv, float waterMask, float depthProx) {
   return col * energy * u_sunbeams * 0.58;
 }
 
+// 9-tap Gaussian feather for silky underwater optical layer transitions (eliminates hard cutout edges!)
+vec4 sampleMaskFeathered(vec2 uv, float radiusPx) {
+  vec2 r = u_texelSize * radiusPx;
+  vec2 d = r * 0.7071;
+  vec4 c = texture(u_maskTex, clamp(uv, vec2(0.0), vec2(1.0))) * 0.28;
+  c += (texture(u_maskTex, clamp(uv + vec2( r.x, 0.0), vec2(0.0), vec2(1.0))) +
+        texture(u_maskTex, clamp(uv + vec2(-r.x, 0.0), vec2(0.0), vec2(1.0))) +
+        texture(u_maskTex, clamp(uv + vec2(0.0,  r.y), vec2(0.0), vec2(1.0))) +
+        texture(u_maskTex, clamp(uv + vec2(0.0, -r.y), vec2(0.0), vec2(1.0)))) * 0.11;
+  c += (texture(u_maskTex, clamp(uv + vec2( d.x,  d.y), vec2(0.0), vec2(1.0))) +
+        texture(u_maskTex, clamp(uv + vec2(-d.x,  d.y), vec2(0.0), vec2(1.0))) +
+        texture(u_maskTex, clamp(uv + vec2( d.x, -d.y), vec2(0.0), vec2(1.0))) +
+        texture(u_maskTex, clamp(uv + vec2(-d.x, -d.y), vec2(0.0), vec2(1.0)))) * 0.07;
+  return c;
+}
+
+float sampleMarineFeathered(vec2 uv, float radiusPx) {
+  vec2 r = u_texelSize * radiusPx;
+  vec2 d = r * 0.7071;
+  float c = texture(u_auxTex, clamp(uv, vec2(0.0), vec2(1.0))).r * 0.28;
+  c += (texture(u_auxTex, clamp(uv + vec2( r.x, 0.0), vec2(0.0), vec2(1.0))).r +
+        texture(u_auxTex, clamp(uv + vec2(-r.x, 0.0), vec2(0.0), vec2(1.0))).r +
+        texture(u_auxTex, clamp(uv + vec2(0.0,  r.y), vec2(0.0), vec2(1.0))).r +
+        texture(u_auxTex, clamp(uv + vec2(0.0, -r.y), vec2(0.0), vec2(1.0))).r) * 0.11;
+  c += (texture(u_auxTex, clamp(uv + vec2( d.x,  d.y), vec2(0.0), vec2(1.0))).r +
+        texture(u_auxTex, clamp(uv + vec2(-d.x,  d.y), vec2(0.0), vec2(1.0))).r +
+        texture(u_auxTex, clamp(uv + vec2( d.x, -d.y), vec2(0.0), vec2(1.0))).r +
+        texture(u_auxTex, clamp(uv + vec2(-d.x, -d.y), vec2(0.0), vec2(1.0))).r) * 0.07;
+  return c;
+}
+
 vec3 gradePixel(vec2 uv) {
   vec3 raw = texture(u_rawTex, uv).rgb;
-  vec4 masks = texture(u_maskTex, uv);
-  float marineMask = texture(u_auxTex, uv).r;
+  vec4 masksTight = sampleMaskFeathered(uv, 2.6);
+  vec4 masksWide  = sampleMaskFeathered(uv, 7.2);
+  float marineMask = sampleMarineFeathered(uv, 2.8);
 
-  float skinMask = masks.r;
-  float suitMask = masks.g;
-  float reefMask = masks.b;
-  float depthProx = masks.a; // 1.0 = near strobe, 0.0 = far open ocean
-  float waterMask = clamp(1.0 - skinMask - suitMask - marineMask - reefMask, 0.0, 1.0);
+  float skinMask = masksTight.r;
+  float suitMask = masksTight.g;
+  float reefMask = masksWide.b;
+  float depthProx = texture(u_maskTex, uv).a; // 1.0 = near strobe, 0.0 = far open ocean
+
+  // Normalize feathered foreground masks smoothly so total <= 1.0 with zero dark/bright seam
+  float diverTotal = skinMask + suitMask;
+  float nonDiverSpace = clamp(1.0 - diverTotal, 0.0, 1.0);
+  marineMask = min(marineMask, nonDiverSpace);
+  reefMask = min(reefMask, clamp(nonDiverSpace - marineMask, 0.0, 1.0));
+  float waterMask = clamp(1.0 - diverTotal - marineMask - reefMask, 0.0, 1.0);
 
   vec2 off = u_texelSize * 2.5;
   float lumCenter = 0.18 * raw.r + 0.54 * raw.g + 0.28 * raw.b;
@@ -347,6 +385,9 @@ vec3 gradePixel(vec2 uv) {
     sampleLuminance(uv - vec2(0.0, off.y))
   );
   float highFreqDetail = lumCenter - lumBlur;
+  // Dampen sharpening along layer transition seams so boundaries never get an artificial halo/outline!
+  float dominantLayer = max(max(skinMask, suitMask), max(marineMask, max(reefMask, waterMask)));
+  float safeDetail = highFreqDetail * smoothstep(0.46, 0.92, dominantLayer);
 
   // Normalized ambient water chromaticity for adaptive white-balance neutralization
   float wLum = max(0.18 * u_waterRgb.r + 0.54 * u_waterRgb.g + 0.28 * u_waterRgb.b, 0.12);
@@ -408,7 +449,7 @@ vec3 gradePixel(vec2 uv) {
   float cleanSkinLum = max(0.0, autoLum - 0.07 * wLum * dehazeAmt) / max(0.38, 1.0 - 0.07 * wLum * dehazeAmt);
   float liftedSkin = pow(clamp(cleanSkinLum, 0.0, 1.0), mix(0.92, 1.14, darkProtect) + 0.28 * u_skinContrast);
   float sculptedLum = clamp(liftedSkin * 0.84 + 0.16 * smoothstep(0.18, 0.94, cleanSkinLum), 0.0, 1.02);
-  sculptedLum = clamp(sculptedLum + highFreqDetail * (0.46 + 0.28 * u_skinContrast), 0.0, 1.04);
+  sculptedLum = clamp(sculptedLum + safeDetail * (0.46 + 0.28 * u_skinContrast), 0.0, 1.04);
   // Smooth filmic highlight rolloff so shoulders/forearms look naturally underwater-lit, never chalky white!
   sculptedLum = sculptedLum / (1.0 + 0.24 * sculptedLum);
 
@@ -445,7 +486,7 @@ vec3 gradePixel(vec2 uv) {
   float brightSuitCurve = pow(clamp(suitLum, 0.0, 1.0), 0.94);
   float isBrightSuit = smoothstep(wLum * 0.72, wLum * 1.25, lumCenter);
   float balancedSuitLum = mix(shadowLiftSuit, brightSuitCurve * 0.98, isBrightSuit);
-  balancedSuitLum = clamp(balancedSuitLum + highFreqDetail * 0.62, 0.02, 1.12);
+  balancedSuitLum = clamp(balancedSuitLum + safeDetail * 0.62, 0.02, 1.12);
 
   vec3 rawChroma = dehazedSuit / max(0.299 * dehazedSuit.r + 0.587 * dehazedSuit.g + 0.114 * dehazedSuit.b, 0.06);
   vec3 gentleWb = vec3(rawChroma.r * 1.24, rawChroma.g * 0.95, rawChroma.b * 0.97);
@@ -468,7 +509,7 @@ vec3 gradePixel(vec2 uv) {
   vec3 marineDehazed = max(vec3(0.0), (stretched - veil * 0.95) / max(vec3(0.30), 1.0 - veil * 0.95));
   float marineLum = 0.18 * marineDehazed.r + 0.54 * marineDehazed.g + 0.28 * marineDehazed.b;
   // Crisp micro-contrast on scales, gills, eyes & fins
-  float crispLum = clamp(pow(clamp(marineLum, 0.0, 1.05), 0.96) + highFreqDetail * (1.05 * u_rockClarity + 0.80 * u_marineClarity), 0.0, 1.15);
+  float crispLum = clamp(pow(clamp(marineLum, 0.0, 1.05), 0.96) + safeDetail * (1.05 * u_rockClarity + 0.80 * u_marineClarity), 0.0, 1.15);
 
   // Per-pixel Fish Body vs Inter-Fish Open Blue Water separator
   vec3 rawChromaNorm = raw / max(lumCenter, 0.06);
@@ -520,7 +561,7 @@ vec3 gradePixel(vec2 uv) {
   float rockLum = 0.18 * reefDehazed.r + 0.54 * reefDehazed.g + 0.28 * reefDehazed.b;
   // Shadow-preserving clarity (gamma 1.04 instead of 1.56 so yellow brain coral & seabed stay luminous!)
   rockLum = pow(clamp(rockLum, 0.0, 1.10), 1.04 + 0.12 * dehazeAmt);
-  rockLum = clamp(rockLum + highFreqDetail * (1.15 * u_rockClarity), 0.0, 1.12);
+  rockLum = clamp(rockLum + safeDetail * (1.15 * u_rockClarity), 0.0, 1.12);
 
   float rockExposure = mix(1.00, 0.80, clamp(-effectiveEv * 0.50, 0.0, 1.0)) * reefHeroBoost;
   vec3 neutralStone = rockLum * rockExposure * vec3(0.88, 0.96, 1.04);
@@ -673,6 +714,8 @@ export class UnderwaterWebGLRenderer {
   private lumaP98 = 0.92;
   private greenCast = 0.0;
   private autoHero: 'diver' | 'marine' | 'reef' | 'water' = 'diver';
+  private quadBuffer: WebGLBuffer | null = null;
+  private uniformCache = new Map<string, WebGLUniformLocation | null>();
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -683,6 +726,24 @@ export class UnderwaterWebGLRenderer {
     this.gl = gl;
     this.program = this.createProgram(VERTEX_SHADER, FRAGMENT_SHADER);
     this.initQuad();
+  }
+
+  private getUniform(name: string): WebGLUniformLocation | null {
+    if (!this.uniformCache.has(name)) {
+      this.uniformCache.set(name, this.gl.getUniformLocation(this.program, name));
+    }
+    return this.uniformCache.get(name) ?? null;
+  }
+
+  dispose(): void {
+    const gl = this.gl;
+    if (this.rawTex) { gl.deleteTexture(this.rawTex); this.rawTex = null; }
+    if (this.maskTex) { gl.deleteTexture(this.maskTex); this.maskTex = null; }
+    if (this.auxTex) { gl.deleteTexture(this.auxTex); this.auxTex = null; }
+    if (this.refTex) { gl.deleteTexture(this.refTex); this.refTex = null; }
+    if (this.quadBuffer) { gl.deleteBuffer(this.quadBuffer); this.quadBuffer = null; }
+    gl.deleteProgram(this.program);
+    this.uniformCache.clear();
   }
 
   private compileShader(type: number, source: string): WebGLShader {
@@ -718,6 +779,7 @@ export class UnderwaterWebGLRenderer {
     const vao = gl.createVertexArray();
     gl.bindVertexArray(vao);
     const buf = gl.createBuffer();
+    this.quadBuffer = buf;
     gl.bindBuffer(gl.ARRAY_BUFFER, buf);
     gl.bufferData(gl.ARRAY_BUFFER, vertices, gl.STATIC_DRAW);
     const loc = gl.getAttribLocation(this.program, 'a_pos');
@@ -825,8 +887,8 @@ export class UnderwaterWebGLRenderer {
     gl.viewport(0, 0, this.canvas.width, this.canvas.height);
     gl.useProgram(this.program);
 
-    const set1f = (name: string, val: number) => gl.uniform1f(gl.getUniformLocation(this.program, name), val);
-    const set1i = (name: string, val: number) => gl.uniform1i(gl.getUniformLocation(this.program, name), val);
+    const set1f = (name: string, val: number) => gl.uniform1f(this.getUniform(name), val);
+    const set1i = (name: string, val: number) => gl.uniform1i(this.getUniform(name), val);
 
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.rawTex);
@@ -845,9 +907,9 @@ export class UnderwaterWebGLRenderer {
     set1i('u_refTex', 3);
 
     set1i('u_hasRef', this.hasRef ? 1 : 0);
-    gl.uniform2f(gl.getUniformLocation(this.program, 'u_texelSize'), 1.0 / this.imgWidth, 1.0 / this.imgHeight);
+    gl.uniform2f(this.getUniform('u_texelSize'), 1.0 / this.imgWidth, 1.0 / this.imgHeight);
     gl.uniform3f(
-      gl.getUniformLocation(this.program, 'u_waterRgb'),
+      this.getUniform('u_waterRgb'),
       this.waterRgb[0],
       this.waterRgb[1],
       this.waterRgb[2]
@@ -902,7 +964,7 @@ export class UnderwaterWebGLRenderer {
     };
     set1i('u_sunStyle', sunStyleMap[params.sunStyle] ?? 0);
     gl.uniform2f(
-      gl.getUniformLocation(this.program, 'u_sunOrigin'),
+      this.getUniform('u_sunOrigin'),
       params.sunOriginX,
       params.sunOriginY
     );

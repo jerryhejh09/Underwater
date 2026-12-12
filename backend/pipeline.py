@@ -1339,7 +1339,7 @@ class UnderwaterMaskEngine:
                 * (diver_halo < 0.5).astype(np.float32)
                 * (~ui_mask).astype(np.float32)
             )
-            # Only segment depth+deviation salient foreground entities (never union flat terrain/sand/blurry coral sheets!)
+            # Only segment depth+deviation salient foreground entities (never union flat seabed/sand/blurry coral sheets!)
             sal_union = sal_map > 0.22
             sal_bin = cv2.morphologyEx(
                 sal_union.astype(np.uint8), cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
@@ -1348,7 +1348,7 @@ class UnderwaterMaskEngine:
             sal_cands: List[Dict[str, Any]] = []
             for si in range(1, n_s):
                 sx, sy, sbw, sbh, sarea = s_stats[si]
-                if sarea < max(200, int(0.004 * h * w)) or sarea > int(0.55 * h * w):
+                if sarea < max(200, int(0.004 * h * w)) or sarea > int(0.50 * h * w):
                     continue
                 if self._is_corner_ui_badge(sx, sy, sbw, sbh, w, h):
                     continue
@@ -1360,6 +1360,31 @@ class UnderwaterMaskEngine:
                         "crop_box": (px1, py1, px2, py2),
                         "mask": s_mask,
                         "terr_mean": float(ade_terrain[s_mask].mean()),
+                        "raw_crop": raw_rgb[py1:py2, px1:px2],
+                        "norm_crop": norm_rgb[py1:py2, px1:px2],
+                    }
+                )
+            # Also inspect compact, isolated ade_terrain islands (e.g. whales/sharks mislabeled as rock by ADE20K)
+            # while strictly excluding wide seabed/coral walls (area > 28% or spanning image width/height)!
+            terr_isl = ((ade_terrain > 0.35) & (occupied_a < 0.25) & (~ui_mask) & (surface_glare_soft < 0.45)).astype(np.uint8)
+            terr_isl = cv2.morphologyEx(terr_isl, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+            n_ti, ti_cc, ti_stats, _ = cv2.connectedComponentsWithStats(terr_isl, connectivity=8)
+            for ti in range(1, n_ti):
+                tx, ty, tbw, tbh, tarea = ti_stats[ti]
+                if tarea < max(300, int(0.006 * h * w)) or tarea > int(0.28 * h * w):
+                    continue
+                if tbw > int(0.85 * w) or tbh > int(0.88 * h):
+                    continue
+                if self._is_corner_ui_badge(tx, ty, tbw, tbh, w, h):
+                    continue
+                t_mask = ti_cc == ti
+                px1, py1 = max(0, tx - int(0.18 * tbw)), max(0, ty - int(0.18 * tbh))
+                px2, py2 = min(w, tx + tbw + int(0.18 * tbw)), min(h, ty + tbh + int(0.18 * tbh))
+                sal_cands.append(
+                    {
+                        "crop_box": (px1, py1, px2, py2),
+                        "mask": t_mask,
+                        "terr_mean": 0.65,  # Require higher MobileNetV3 confidence (>= 0.45) to rescue from terrain
                         "raw_crop": raw_rgb[py1:py2, px1:px2],
                         "norm_crop": norm_rgb[py1:py2, px1:px2],
                     }

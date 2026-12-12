@@ -1,13 +1,21 @@
 import hashlib
 import json
 import os
+import shutil
 from pathlib import Path
 from fastapi import FastAPI, File, UploadFile, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from PIL import Image
+from PIL import Image, UnidentifiedImageError
 
 from pipeline import UnderwaterMaskEngine, decode_image_file
+
+MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB upload safety cap
+MAX_CACHED_JOBS = 40                 # Automatic LRU disk cap for cloud deployments
+ALLOWED_EXTENSIONS = {
+    ".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff",
+    ".orf", ".arw", ".cr2", ".cr3", ".dng", ".nef", ".rw2", ".raf", ".pef",
+}
 
 _HERE = Path(__file__).resolve().parent
 WORKSPACE_ROOT = _HERE.parent if _HERE.name == "backend" else _HERE
@@ -108,14 +116,33 @@ def get_builtin_sample() -> dict:
     return payload
 
 
+def _evict_old_outputs() -> None:
+    """Keep ephemeral cloud disk bounded by removing oldest upload caches beyond MAX_CACHED_JOBS."""
+    upload_dirs = [
+        p for p in OUTPUTS_DIR.iterdir()
+        if p.is_dir() and p.name.startswith("upload_")
+    ]
+    if len(upload_dirs) <= MAX_CACHED_JOBS:
+        return
+    upload_dirs.sort(key=lambda p: p.stat().st_mtime)
+    for stale in upload_dirs[: len(upload_dirs) - MAX_CACHED_JOBS]:
+        shutil.rmtree(stale, ignore_errors=True)
+
+
 @app.post("/api/analyze")
 async def analyze_upload(file: UploadFile = File(...)) -> dict:
-    content = await file.read()
+    content = await file.read(MAX_UPLOAD_BYTES + 1)
     if not content:
         raise HTTPException(status_code=400, detail="Uploaded file is empty")
+    if len(content) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Uploaded file exceeds 50 MB limit")
+
+    safe_name = Path(file.filename or "upload.jpg").name
+    suffix = Path(safe_name).suffix.lower() or ".jpg"
+    if suffix not in ALLOWED_EXTENSIONS:
+        raise HTTPException(status_code=400, detail=f"Unsupported file format: {suffix}")
 
     digest = hashlib.sha1(content).hexdigest()[:12]
-    suffix = Path(file.filename or "upload.jpg").suffix.lower() or ".jpg"
     job_id = f"upload_{digest}"
     job_dir = OUTPUTS_DIR / job_id
     job_dir.mkdir(parents=True, exist_ok=True)
@@ -123,8 +150,14 @@ async def analyze_upload(file: UploadFile = File(...)) -> dict:
     orig_path = job_dir / f"original{suffix}"
     orig_path.write_bytes(content)
 
-    payload = process_and_cache(orig_path, job_id)
-    payload["title"] = file.filename or "自定义上传照片"
+    try:
+        payload = process_and_cache(orig_path, job_id)
+    except (UnidentifiedImageError, ValueError, OSError) as exc:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        raise HTTPException(status_code=400, detail=f"Invalid or unreadable image file: {exc}") from exc
+
+    _evict_old_outputs()
+    payload["title"] = safe_name or "自定义上传照片"
     return payload
 
 

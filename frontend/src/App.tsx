@@ -132,6 +132,11 @@ export function App() {
         setLoadingText(null);
       }
     })();
+
+    return () => {
+      rendererRef.current?.dispose();
+      rendererRef.current = null;
+    };
   }, []);
 
   useEffect(() => {
