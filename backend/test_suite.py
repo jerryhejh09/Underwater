@@ -77,7 +77,7 @@ def run_all_tests() -> None:
         (
             "builtin_freedive_sample",
             SAMPLES_DIR / "sample_raw.png",
-            {"skin_min": 0.70, "skin_max": 1.45, "suit_min": 0.75, "suit_max": 1.45, "marine_max": 0.1, "reef_min": 28.0, "max_ms": 4000},
+            {"skin_min": 0.70, "skin_max": 1.45, "suit_min": 0.75, "suit_max": 1.45, "marine_max": 0.1, "reef_min": 10.0, "reef_max": 24.0, "max_ms": 4000},
         ),
     ]
     for uid, bounds in [

@@ -1461,8 +1461,30 @@ class UnderwaterMaskEngine:
         valid_terrain = cv2.GaussianBlur(valid_terrain, (0, 0), sigmaX=6.0)
         reef_raw = np.clip((terrain_clean * np.clip(valid_terrain * 1.5, 0.0, 1.0) - 0.16) / 0.45, 0.0, 1.0)
         if reef_raw.max() > 0.1:
-            reef_refined = guided_filter_color(img_f, reef_raw, radius=max(6, min(h, w) // 80), eps=1.2e-3)
-            reef_mask = np.clip(reef_refined, 0.0, 1.0) * (1.0 - occupied)
+            # 3D Depth-Aware Foreground vs Background Reef Separation:
+            # Distant seabed/abyssal rock (low depth_refined) belongs optically to the Background Water layer,
+            # while near cliffs/corals (high depth_refined) stay in the Foreground Reef layer.
+            reef_cand = reef_raw > 0.25
+            if np.count_nonzero(reef_cand) >= 64:
+                r_depths = depth_refined[reef_cand]
+                r_p15, r_p85 = float(np.percentile(r_depths, 15)), float(np.percentile(r_depths, 85))
+                bg_lo = 0.38
+                fg_hi = 0.56
+                # When a scene spans both near foreground cliffs and distant abyssal seabed,
+                # tighten the cutoff cleanly between them so the far seabed merges completely into Background.
+                if r_p85 > 0.65 and (r_p85 - r_p15) > 0.30:
+                    bg_lo = max(bg_lo, min(0.46, r_p85 - 0.34))
+                    fg_hi = max(bg_lo + 0.14, min(0.62, fg_hi + 0.04))
+                depth_smooth = cv2.GaussianBlur(depth_refined, (0, 0), sigmaX=max(4.0, min(h, w) / 90.0))
+                t_fg = np.clip((depth_smooth - bg_lo) / max(fg_hi - bg_lo, 1e-4), 0.0, 1.0)
+                reef_fg_depth = t_fg * t_fg * (3.0 - 2.0 * t_fg)
+                reef_raw = reef_raw * reef_fg_depth
+
+            if reef_raw.max() > 0.1:
+                reef_refined = guided_filter_color(img_f, reef_raw, radius=max(6, min(h, w) // 80), eps=1.2e-3)
+                reef_mask = np.clip(reef_refined, 0.0, 1.0) * (1.0 - occupied)
+            else:
+                reef_mask = np.zeros((h, w), dtype=np.float32)
         else:
             reef_mask = np.zeros((h, w), dtype=np.float32)
 
@@ -1541,7 +1563,7 @@ class UnderwaterMaskEngine:
             "mask_pack": mask_pack,
             "aux_pack": aux_pack,
             "diagnostics": {
-                "pipeline_version": 13,
+                "pipeline_version": 14,
                 "hero_subject": hero_subject,
                 "scene_luma": round(float(valid_luma.mean()) if valid_luma.size > 0 else 0.45, 3),
                 "luma_p02": round(luma_p02, 4),

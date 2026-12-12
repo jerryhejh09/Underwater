@@ -565,7 +565,7 @@ vec3 gradePixel(vec2 uv) {
   float rockLum = 0.18 * reefDehazed.r + 0.54 * reefDehazed.g + 0.28 * reefDehazed.b;
   // Shadow-preserving clarity (gamma 1.04 instead of 1.56 so yellow brain coral & seabed stay luminous!)
   rockLum = pow(clamp(rockLum, 0.0, 1.10), 1.04 + 0.12 * dehazeAmt);
-  rockLum = clamp(rockLum + safeDetail * (1.15 * u_rockClarity), 0.0, 1.12);
+  rockLum = clamp(rockLum + safeDetail * (1.15 * u_rockClarity * nearWeight), 0.0, 1.12);
 
   float rockExposure = mix(1.00, 0.80, clamp(-effectiveEv * 0.50, 0.0, 1.0)) * reefHeroBoost;
   vec3 neutralStone = rockLum * rockExposure * vec3(0.88, 0.96, 1.04);
@@ -595,8 +595,9 @@ vec3 gradePixel(vec2 uv) {
     litReef = mix(neutralStone, slateStone, slateMix);
   }
 
-  vec3 deepAmbientRock = mix(water * 0.88, neutralStone * vec3(0.56, 0.80, 1.05) * verticalDepth, 0.35);
-  vec3 reefTarget = mix(deepAmbientRock, litReef, clamp(nearWeight * 0.68 + 0.32, 0.0, 1.0));
+  // Smooth 3D depth falloff: mid/far reef fades directly into ambient background water (no forced gray floor!)
+  float reefDepthBlend = smoothstep(0.18, 0.72, nearWeight);
+  vec3 reefTarget = mix(water, litReef, reefDepthBlend);
   vec3 reefFinal = mix(water, reefTarget, clamp(u_reefNeutralize, 0.0, 1.0));
 
   // =========================================================================
