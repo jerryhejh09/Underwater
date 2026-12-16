@@ -20,7 +20,7 @@ if gr is not None:
     os.environ["AQUASTROBE_USE_GRADIO"] = "1"
 
 import uvicorn
-from main import app as fastapi_app, FRONTEND_DIST, SAMPLES_DIR  # noqa: E402
+from main import app as fastapi_app, FRONTEND_DIST, SAMPLES_DIR, PIPELINE_CACHE_VERSION  # noqa: E402
 
 
 FULLSCREEN_CSS = """
@@ -45,7 +45,7 @@ footer { display: none !important; }
 """
 
 
-def _iframe_html(studio_url: str = "/studio/") -> str:
+def _iframe_html(studio_url: str = f"/studio/?v={PIPELINE_CACHE_VERSION}") -> str:
     return (
         f'<iframe src="{studio_url}" '
         'style="width:100%;height:100vh;min-height:820px;border:none;display:block;background:#07111e;" '
@@ -61,10 +61,10 @@ def _resolve_studio_url(request: "gr.Request") -> str:
             proto = headers.get("x-forwarded-proto")
             if not proto:
                 proto = "http" if ("127.0.0.1" in host or "localhost" in host) else "https"
-            return _iframe_html(f"{proto}://{host}/studio/")
+            return _iframe_html(f"{proto}://{host}/studio/?v={PIPELINE_CACHE_VERSION}")
     except Exception:
         pass
-    return _iframe_html("/studio/")
+    return _iframe_html(f"/studio/?v={PIPELINE_CACHE_VERSION}")
 
 
 def build_app():
@@ -77,7 +77,7 @@ def build_app():
         demo = gr.Blocks(title="AquaStrobe AI")
 
     with demo:
-        frame = gr.HTML(_iframe_html("/studio/"), elem_id="aquastrobe-frame-wrap")
+        frame = gr.HTML(_iframe_html(f"/studio/?v={PIPELINE_CACHE_VERSION}"), elem_id="aquastrobe-frame-wrap")
         demo.load(fn=_resolve_studio_url, inputs=None, outputs=frame)
 
     return gr.mount_gradio_app(fastapi_app, demo, path="/")

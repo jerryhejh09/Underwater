@@ -112,6 +112,7 @@ export function App() {
           data.diagnostics.hero_subject,
           {
             lumaP02: data.diagnostics.luma_p02,
+            lumaP50: data.diagnostics.luma_p50,
             lumaP98: data.diagnostics.luma_p98,
             greenCast: data.diagnostics.green_cast,
             marineSubtype: data.diagnostics.marine_subtype,
@@ -373,8 +374,10 @@ export function App() {
         data.diagnostics.hero_subject,
         {
           lumaP02: data.diagnostics.luma_p02,
+          lumaP50: data.diagnostics.luma_p50,
           lumaP98: data.diagnostics.luma_p98,
           greenCast: data.diagnostics.green_cast,
+          marineSubtype: data.diagnostics.marine_subtype,
         }
       );
       setScene(data);

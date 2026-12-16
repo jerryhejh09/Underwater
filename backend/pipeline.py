@@ -1676,6 +1676,20 @@ class UnderwaterMaskEngine:
                 if r_p85 > 0.65 and (r_p85 - r_p15) > 0.30:
                     bg_lo = max(bg_lo, min(0.46, r_p85 - 0.34))
                     fg_hi = max(bg_lo + 0.14, min(0.62, fg_hi + 0.04))
+                # Geodesic cliff-crown depth propagation: backlit upper ridges of a foreground cliff
+                # inherit foreground proximity along connected reef contours (~7.5% min-dim reach),
+                # while distant seabed islands stay untouched in Background Water.
+                r_cand_u8 = reef_cand.astype(np.uint8)
+                fg_core = ((depth_refined >= fg_hi - 0.04) & reef_cand).astype(np.float32) * depth_refined
+                if float(fg_core.max()) >= 0.50:
+                    cur = fg_core.copy()
+                    k_rad = max(4, int(round(min(h, w) * 0.012)))
+                    k_geo = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * k_rad + 1, 2 * k_rad + 1))
+                    for _ in range(6):
+                        cur = cv2.dilate(cur, k_geo) * r_cand_u8
+                    prop = cv2.GaussianBlur(np.maximum(depth_refined, cur * 0.96), (0, 0), sigmaX=2.5)
+                    depth_refined = np.where(reef_cand, np.maximum(depth_refined, prop), depth_refined)
+
                 depth_smooth = cv2.GaussianBlur(depth_refined, (0, 0), sigmaX=max(4.0, min(h, w) / 90.0))
                 t_fg = np.clip((depth_smooth - bg_lo) / max(fg_hi - bg_lo, 1e-4), 0.0, 1.0)
                 reef_fg_depth = t_fg * t_fg * (3.0 - 2.0 * t_fg)
@@ -1770,7 +1784,7 @@ class UnderwaterMaskEngine:
             "mask_pack": mask_pack,
             "aux_pack": aux_pack,
             "diagnostics": {
-                "pipeline_version": 17,
+                "pipeline_version": 18,
                 "hero_subject": hero_subject,
                 "marine_subtype": marine_subtype,
                 "scene_luma": round(float(valid_luma.mean()) if valid_luma.size > 0 else 0.45, 3),
